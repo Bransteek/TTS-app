@@ -215,3 +215,74 @@ async def test_delete_removes_model(tmp_path, package):
     manager.delete()
     assert not manager.is_installed()
     assert manager.installed_bytes() == 0
+
+
+async def test_cancel_during_extraction_waits_and_cleans(tmp_path, package, monkeypatch):
+    import threading
+
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def slow_extract(zf, tmp, cancel):
+        (tmp / "en_es").mkdir(parents=True, exist_ok=True)
+        entered.set()
+        try:
+            while not cancel.wait(0.01):
+                pass
+            (tmp / "en_es" / "late.txt").write_bytes(b"x")  # sigue escribiendo tras cancelar
+            raise RuntimeError("cancelado")
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(TranslationModelManager, "_extract", staticmethod(slow_extract))
+    manager = manager_for(tmp_path, ok(package))
+    task = asyncio.create_task(manager.download())
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()  # el hilo ya terminó cuando download() devolvió
+    assert not manager.is_installed()
+    assert leftovers(manager) == []
+
+
+async def test_disk_write_error_is_final(tmp_path, package, monkeypatch):
+    import builtins
+
+    real_open = builtins.open
+
+    def failing_open(file, *a, **k):
+        if str(file).endswith(".part-en_es.zip"):
+            raise OSError(28, "No space left on device")
+        return real_open(file, *a, **k)
+
+    monkeypatch.setattr("lector.translate.model_manager.open", failing_open, raising=False)
+    manager = manager_for(tmp_path, ok(package))
+    with pytest.raises(TranslationFailed) as info:
+        await manager.download()
+    assert info.value.recoverable is False
+    assert leftovers(manager) == []
+
+
+async def test_redirect_to_other_host_rejected(tmp_path, package):
+    def handler(request):
+        if request.url.host == "argos-net.com":
+            return httpx.Response(302, headers={"location": "https://evil.example/m.zip"})
+        return httpx.Response(200, content=package)
+
+    manager = manager_for(tmp_path, handler)
+    with pytest.raises(TranslationFailed):
+        await manager.download()
+    assert not manager.is_installed()
+
+
+async def test_redirect_to_subdomain_allowed(tmp_path, package):
+    def handler(request):
+        if request.url.host == "argos-net.com":
+            return httpx.Response(302, headers={"location": "https://cdn.argos-net.com/m.zip"})
+        return httpx.Response(200, content=package)
+
+    manager = manager_for(tmp_path, handler)
+    await manager.download()
+    assert manager.is_installed()

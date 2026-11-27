@@ -5,6 +5,7 @@ import asyncio
 import os
 import shutil
 import stat
+import threading
 import zipfile
 import zlib
 from collections.abc import Callable
@@ -30,6 +31,14 @@ _REQUIRED = (("model", "model.bin"), ("sentencepiece.model",))
 
 def _broken() -> TranslationFailed:
     return TranslationFailed(TRANSLATOR_DOWNLOAD_BROKEN)
+
+
+class _Cancelled(Exception):
+    """El hilo de extracción vio la señal de cancelación."""
+
+
+def _allowed_host(host: str) -> bool:
+    return host == ALLOWED_HOST or host.endswith("." + ALLOWED_HOST)
 
 
 def _safe_member(name: str) -> PurePosixPath:
@@ -80,9 +89,22 @@ class TranslationModelManager:
                 return
             part = self.directory / _PART_NAME
             tmp = self.directory / _TMP_NAME
+            cancel = threading.Event()
             try:
                 await self._fetch(part, progress)
-                await asyncio.to_thread(self._install, part, tmp)
+                task = asyncio.ensure_future(asyncio.to_thread(self._install, part, tmp, cancel))
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    # El hilo no se puede cancelar: se le avisa y se espera a que
+                    # termine antes de limpiar y de soltar el candado.
+                    cancel.set()
+                    while not task.done():
+                        try:
+                            await asyncio.shield(task)
+                        except BaseException:
+                            pass
+                    raise
             finally:
                 part.unlink(missing_ok=True)
                 shutil.rmtree(tmp, ignore_errors=True)
@@ -97,7 +119,7 @@ class TranslationModelManager:
                 timeout=_TIMEOUT, follow_redirects=True, transport=self._transport
             ) as client:
                 async with client.stream("GET", MODEL_URL) as resp:
-                    if resp.url.scheme != "https":
+                    if resp.url.scheme != "https" or not _allowed_host(resp.url.host):
                         raise _broken()
                     if resp.status_code >= 500:
                         raise PageUnreachable()
@@ -107,36 +129,47 @@ class TranslationModelManager:
                     if length > MAX_DOWNLOAD_BYTES:
                         raise _broken()
                     total = length or MODEL_BYTES
-                    self.directory.mkdir(parents=True, exist_ok=True)
                     got = 0
-                    with open(part, "wb") as fh:
+                    try:
+                        self.directory.mkdir(parents=True, exist_ok=True)
+                        fh = open(part, "wb")
+                    except OSError as exc:
+                        raise _broken() from exc
+                    with fh:
                         async for data in resp.aiter_bytes(65536):
                             got += len(data)
                             if got > MAX_DOWNLOAD_BYTES:
                                 raise _broken()
-                            fh.write(data)
+                            try:
+                                fh.write(data)
+                            except OSError as exc:
+                                raise _broken() from exc
                             if progress:
                                 progress(min(got / total, 0.99))
                     if length and got != length:
                         raise PageUnreachable()
-        except (httpx.HTTPError, OSError) as exc:
+        except httpx.HTTPError as exc:
             raise PageUnreachable() from exc
 
-    def _install(self, part: Path, tmp: Path) -> None:
-        shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True)
+    def _install(self, part: Path, tmp: Path, cancel: threading.Event) -> None:
         try:
+            shutil.rmtree(tmp, ignore_errors=True)
+            tmp.mkdir(parents=True)
             with zipfile.ZipFile(part) as zf:
-                self._extract(zf, tmp)
-        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
+                self._extract(zf, tmp, cancel)
+            if not all((tmp / MODEL_SUBDIR).joinpath(*req).is_file() for req in _REQUIRED):
+                raise _broken()
+            if cancel.is_set():
+                raise _Cancelled()
+            shutil.rmtree(self.model_dir, ignore_errors=True)
+            os.replace(tmp / MODEL_SUBDIR, self.model_dir)
+        except (
+            zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError, OSError
+        ) as exc:
             raise _broken() from exc
-        if not all((tmp / MODEL_SUBDIR).joinpath(*req).is_file() for req in _REQUIRED):
-            raise _broken()
-        shutil.rmtree(self.model_dir, ignore_errors=True)
-        os.replace(tmp / MODEL_SUBDIR, self.model_dir)
 
     @staticmethod
-    def _extract(zf: zipfile.ZipFile, tmp: Path) -> None:
+    def _extract(zf: zipfile.ZipFile, tmp: Path, cancel: threading.Event) -> None:
         infos = zf.infolist()
         selected = []
         for info in infos:
@@ -154,12 +187,16 @@ class TranslationModelManager:
         written = 0
         root = tmp.resolve()
         for info, path in selected:
+            if cancel.is_set():
+                raise _Cancelled()
             dest = (tmp / Path(*path.parts)).resolve()
             if not dest.is_relative_to(root):
                 raise _broken()
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, open(dest, "wb") as out:
                 while chunk := src.read(1 << 20):
+                    if cancel.is_set():
+                        raise _Cancelled()
                     written += len(chunk)
                     if written > MAX_EXTRACTED_BYTES:
                         raise _broken()
