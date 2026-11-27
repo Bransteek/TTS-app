@@ -692,6 +692,16 @@ def test_ambiguous_next_choice_waits_until_window_is_shown(qtbot, make_window, c
 # --- historial, cierre y avisos ------------------------------------------------------------------
 
 
+def test_history_button_visible_in_window_opens_history(qtbot, make_window, ctl, conn):
+    window = make_window(show=True)
+    assert window.history_button.text() == "Historial…"
+    assert window.history_button.isVisible()
+
+    window.history_button.click()
+    qtbot.waitUntil(lambda: window.history_dialog is not None and window.history_dialog.isVisible(),
+                    timeout=WAIT_MS)
+
+
 def test_history_dialog_lists_and_opens_document(qtbot, make_window, ctl, conn):
     doc = make_doc()
     DocumentRepo(conn).upsert(doc, None, None, None)
