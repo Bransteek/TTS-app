@@ -77,7 +77,11 @@ async def test_user_agent_and_no_ajax_header_on_get():
     fetcher = make_fetcher(handler)
     await fetcher.get("http://a.test/")
     await fetcher.aclose()
-    assert "Chrome" in seen[0].headers["user-agent"]
+    # La app dice lo que es: hay CDN (p. ej. el de aresrealm.com) que rechazan con 403 a
+    # quien se presenta como Chrome sin serlo.
+    user_agent = seen[0].headers["user-agent"]
+    assert user_agent.startswith("LectorTTS/")
+    assert not any(browser in user_agent for browser in ("Mozilla", "Chrome", "Safari"))
     assert "x-requested-with" not in seen[0].headers
 
 

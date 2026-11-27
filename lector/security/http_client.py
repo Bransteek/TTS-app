@@ -24,10 +24,9 @@ import httpx
 from ..errors import InvalidUrl, LectorError, PageUnreachable, ServerBusy
 from .url_validator import ensure_public_ip, resolve_public, validate_url
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
+# La app dice lo que es. Hacerse pasar por un navegador no ayuda: hay CDN (p. ej. el
+# de aresrealm.com) que rechazan con 403 a quien dice ser Chrome sin serlo.
+USER_AGENT = "LectorTTS/1.0"
 ALLOWED_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
 REDIRECT_CODES = {301, 302, 303, 307, 308}
 # Respuestas que piden volver a intentarlo más tarde (además de 5xx): recuperables.
