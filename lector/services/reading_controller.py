@@ -301,7 +301,7 @@ class ReadingController:
         self._end: _End | None = None
         # Época en que `_end` ya tocaba pero esperó a un capítulo elegido en camino.
         self._end_held: int | None = None
-        self._picks = 0  # go_to_chapter() esperando su capítulo
+        self._picks = 0  # saltos manuales esperando su capítulo (_held_end)
         self._epoch = 0  # cambia con cada salto, play o stop
         self._shown_locator: str | None = None
         self._nav_tasks: set[asyncio.Task] = set()  # navegaciones manuales en curso
@@ -479,7 +479,7 @@ class ReadingController:
             return
         current, epoch, nav = base[0], self._epoch, self._session.nav
         nav.reset_visited(current.ref)  # un salto manual nunca es un ciclo por sí solo
-        with self._visible_wait():
+        with self._visible_wait(), self._held_end():
             try:
                 nxt = await self._navigate(nav.next_of(current))
             except AmbiguousNextChapter as exc:
@@ -494,8 +494,8 @@ class ReadingController:
             if nxt is None:
                 self._notice("info", NO_MORE_CHAPTERS)
                 return
-            self._chapter_index(nxt, hint=self._chapter_index(current) + 1)
-            await self._jump(nxt, epoch)
+            await self._land(nxt, epoch,
+                             self._chapter_index(nxt, hint=self._chapter_index(current) + 1))
 
     async def prev_chapter(self) -> None:
         if not self._controllable():
@@ -504,7 +504,7 @@ class ReadingController:
         if base is None:
             return
         current, epoch = base[0], self._epoch
-        with self._visible_wait():
+        with self._visible_wait(), self._held_end():
             try:
                 previous = await self._navigate(self._session.nav.prev_of(current))
             except LectorError as exc:
@@ -515,8 +515,8 @@ class ReadingController:
             if previous is None:
                 self._notice("info", FIRST_CHAPTER)
                 return
-            self._chapter_index(previous, hint=self._chapter_index(current) - 1)
-            await self._jump(previous, epoch)
+            await self._land(previous, epoch,
+                             self._chapter_index(previous, hint=self._chapter_index(current) - 1))
 
     async def go_to_chapter(self, doc_id: str, locator: str, index: int | None = None) -> bool:
         """Salta al principio del capítulo `locator` de `doc_id` (el desplegable).
@@ -539,10 +539,7 @@ class ReadingController:
             await self.play(doc_id, Position(number or 0, ref.locator, 0, 0, 0, None))
             return True
         epoch = self._epoch
-        # Mientras el capítulo elegido está en camino, el final de la lectura (la cola se
-        # acabó) espera: la sesión sigue y se ve la espera de red, no «terminado».
-        self._picks += 1
-        try:
+        with self._held_end():
             try:
                 chapter = await self._navigate(session.nav.get(ref))
             except LectorError as exc:
@@ -550,22 +547,7 @@ class ReadingController:
                 return False
             if chapter is _ABORTED:
                 return False
-            number = self._chapter_index(chapter, hint=number)
-            if self._end_held is None:
-                return await self._jump(chapter, epoch)
-            if epoch != self._epoch:
-                return False
-            # La lectura ya había terminado: se empieza de nuevo, con todo lo que hace play(),
-            # pero una pausa pulsada mientras esperaba se respeta.
-            await self.play(doc_id, Position(number, chapter.ref.locator, 0, 0, 0, None),
-                            keep_paused=True)
-            return True
-        finally:
-            self._picks -= 1
-            # El salto no se hizo: ahora sí termina la lectura. Un final retenido en otra
-            # época ya no vale: stop() o play() lo borran al cambiar la sesión.
-            if not self._picks and self._end_held == self._epoch:
-                self._apply_end()
+            return await self._land(chapter, epoch, self._chapter_index(chapter, hint=number))
 
     async def choose_next(self, ref: ChapterRef) -> None:
         """Sigue por `ref` y lo recuerda como «siguiente» del capítulo actual (§7.4)."""
@@ -573,7 +555,7 @@ class ReadingController:
             return
         base = self._base()
         current, epoch = (base[0] if base else None), self._epoch
-        with self._visible_wait():
+        with self._visible_wait(), self._held_end():
             try:
                 chapter = await self._navigate(self._session.nav.get(ref))
             except LectorError as exc:
@@ -583,7 +565,7 @@ class ReadingController:
                 return
             if current is not None and current.ref.locator != chapter.ref.locator:
                 await self._remember_next(current, chapter.ref)
-            await self._jump(chapter, epoch)
+            await self._land(chapter, epoch, self._chapter_index(chapter))
 
     async def set_voice(
         self, edge_voice: str | None, piper_voice: str | None, apply_now: bool
@@ -992,7 +974,7 @@ class ReadingController:
         if end is None:
             return
         if self._picks and not end.hold:
-            self._end_held = self._epoch  # go_to_chapter() lo aplica si su salto no se hace
+            self._end_held = self._epoch  # _held_end lo aplica si el salto no se hace
             return
         self._end, self._end_held = None, None
         if end.hold:
@@ -1071,6 +1053,35 @@ class ReadingController:
             raise
         finally:
             self._nav_tasks.discard(task)
+
+    @contextmanager
+    def _held_end(self) -> Iterator[None]:
+        """Mientras un salto manual espera su capítulo, el final de la lectura (la cola se
+        acabó) espera: la sesión sigue y se ve la espera de red, no «terminado»."""
+        self._picks += 1
+        try:
+            yield
+        finally:
+            self._picks -= 1
+            # El salto no se hizo: ahora sí termina la lectura. Un final retenido en otra
+            # época ya no vale: stop() o play() lo borran al cambiar la sesión.
+            if not self._picks and self._end_held == self._epoch:
+                self._apply_end()
+
+    async def _land(self, chapter: Chapter, epoch: int, number: int) -> bool:
+        """Salta al principio de `chapter` (número `number`); True si saltó.
+
+        Si la lectura terminó mientras el capítulo estaba en camino (`_held_end`), se
+        empieza de nuevo con todo lo que hace play(), pero una pausa pulsada mientras
+        esperaba se respeta.
+        """
+        if self._end_held is None:
+            return await self._jump(chapter, epoch)
+        if epoch != self._epoch:
+            return False
+        await self.play(self._session.doc.doc_id,
+                        Position(number, chapter.ref.locator, 0, 0, 0, None), keep_paused=True)
+        return True
 
     @contextmanager
     def _visible_wait(self) -> Iterator[None]:

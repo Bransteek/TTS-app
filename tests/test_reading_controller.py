@@ -1647,3 +1647,56 @@ async def test_prev_chapter_from_the_first_one_after_the_end_only_warns(controll
 
     assert rig.events.notices[-1] == ("info", FIRST_CHAPTER)
     assert rig.ctl.state is S.COMPLETED and rig.events.states[before:] == []
+
+
+# Mismo caso que el desplegable (drain_while_a_pick_waits) con los demás saltos manuales:
+# mientras lee, sin red y con la lectura continua apagada, el capítulo actual termina de
+# sonar antes de que llegue el capítulo pedido.
+_JUMPS = {
+    "siguiente": (1, lambda ctl: ctl.next_chapter(), "Cap 2"),
+    "anterior": (2, lambda ctl: ctl.prev_chapter(), "Cap 1"),
+    "elegido": (1, lambda ctl: ctl.choose_next(story_ref(3)), "Cap 3"),
+}
+
+
+async def drain_while_a_jump_waits(rig, start: int, command):
+    await asyncio.wait_for(rig.ctl.set_continuous(False), WAIT_S)
+    await rig.start(story_ref(start).locator)
+    await rig.hear(1)
+    rig.source.failures = Outage(PageUnreachable())
+    jump = asyncio.create_task(command(rig.ctl))
+    await until(lambda: rig.ctl.state is S.WAITING_NETWORK)
+    await rig.hear(3)  # se acaba la cola: el capítulo actual ya sonó entero
+    await settle()
+    return jump
+
+
+@pytest.mark.parametrize("name", list(_JUMPS))
+async def test_queue_draining_while_a_jump_waits_keeps_waiting_then_reads(controller_rig, name):
+    start, command, expected = _JUMPS[name]
+    rig = story_rig(controller_rig, chapters=3, sentences=4, prefetch_ahead=0)
+    jump = await drain_while_a_jump_waits(rig, start, command)
+
+    assert rig.ctl.state is S.WAITING_NETWORK  # sigue «Esperando conexión…», no «terminado»
+    assert S.COMPLETED not in rig.events.states
+    assert ("info", CHAPTER_FINISHED) not in rig.events.notices
+    assert not jump.done()
+    rig.source.failures = []  # vuelve la red
+
+    await asyncio.wait_for(jump, WAIT_S)
+    await rig.hear(1)
+    assert rig.events.heard_at[-1] == (expected, 0)
+    assert rig.ctl.state is S.READING
+
+
+async def test_jump_failing_after_the_queue_drained_ends_the_reading(controller_rig):
+    start, command, _ = _JUMPS["siguiente"]
+    rig = story_rig(controller_rig, chapters=3, sentences=4, prefetch_ahead=0)
+    jump = await drain_while_a_jump_waits(rig, start, command)
+
+    rig.source.failures = [DamagedDocument()]  # al volver a probar, el capítulo no sirve
+
+    await asyncio.wait_for(jump, WAIT_S)
+    await until(lambda: rig.ctl.state is S.COMPLETED)  # ahora sí: terminó el capítulo
+    assert ("info", CHAPTER_FINISHED) in rig.events.notices
+    assert any(level == "warn" for level, _ in rig.events.notices)  # y por qué no se saltó
