@@ -283,3 +283,15 @@ async def test_contents_page_in_body_size_is_not_read(tmp_path):
     doc, first = await PdfSource().open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
     assert [c.title for c in doc.chapters] == ["Capítulo 1", "Capítulo 2", "Capítulo 3"]
     assert "...." not in first.text
+
+
+async def test_heading_over_two_lines_keeps_the_whole_title(tmp_path):
+    pages = [
+        [("Capítulo Uno: Las Responsabilidades\nde un Nivel Ocho", 18), (prose("Uno"), BODY)],
+        [("Capítulo Dos: Corto", 18), (prose("Dos"), BODY)],
+    ]
+    doc, _ = await PdfSource().open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
+    assert [c.title for c in doc.chapters] == [
+        "Capítulo Uno: Las Responsabilidades de un Nivel Ocho", "Capítulo Dos: Corto",
+    ]
+

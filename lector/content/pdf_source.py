@@ -202,18 +202,25 @@ def _median_size(pages: list[_Page]) -> float:
 def _detect_headings(pages: list[_Page]) -> list[tuple[str, int]]:
     median = _median_size(pages)
     found: list[tuple[str, int]] = []
+    minimum = _HEADING_SIZE_RATIO * median
     for page in pages:
         for block in page.blocks:
             hit = next(
                 (
-                    line
-                    for line in block
-                    if _HEADING.match(line.text) and line.size >= _HEADING_SIZE_RATIO * median
+                    i
+                    for i, line in enumerate(block)
+                    if _HEADING.match(line.text) and line.size >= minimum
                 ),
                 None,
             )
-            if hit:
-                found.append((hit.text, page.number))
+            if hit is not None:
+                # Un título largo ocupa varias líneas grandes seguidas.
+                title = [block[hit]]
+                for line in block[hit + 1 :]:
+                    if line.size < minimum:
+                        break
+                    title.append(line)
+                found.append((_join_lines(title), page.number))
                 break  # un capítulo por página como máximo
     return found
 
