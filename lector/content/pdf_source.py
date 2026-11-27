@@ -25,6 +25,8 @@ _HYPHEN_END = re.compile(r"[^\W\d_]-$")
 _HEADING_SIZE_RATIO = 1.2
 _MARGIN_RATIO = 0.08
 _REPEAT_RATIO = 0.30
+_CONTENTS_MIN_ENTRIES = 3
+_CONTENTS_MAX_ENTRY_CHARS = 100
 _SCAN_MIN_CHARS = 20
 _SCAN_MIN_PAGE_RATIO = 0.10
 _WHOLE_DOCUMENT = "Documento completo"
@@ -162,6 +164,23 @@ def _strip_running_lines(pages: list[_Page]) -> None:
         page.blocks = kept
 
 
+def _drop_contents_pages(pages: list[_Page]) -> None:
+    """Vacía las páginas de índice: no son un capítulo ni se leen en voz alta.
+
+    Una página de índice tiene varios bloques cortos que empiezan como un encabezado
+    («Prólogo: …», «Capítulo Uno: …»); una página de texto, como mucho uno.
+    """
+    for page in pages:
+        entries = sum(
+            1
+            for block in page.blocks
+            if _HEADING.match(block[0].text)
+            and sum(len(line.text) for line in block) <= _CONTENTS_MAX_ENTRY_CHARS
+        )
+        if entries >= _CONTENTS_MIN_ENTRIES:
+            page.blocks = []
+
+
 def _median_size(pages: list[_Page]) -> float:
     """Mediana del tamaño de letra ponderada por número de caracteres."""
     weights: dict[float, int] = {}
@@ -253,6 +272,7 @@ class PdfSource(ContentSource):
         if _is_scanned(extracted.pages):
             raise ScannedPdf()
         _strip_running_lines(extracted.pages)
+        _drop_contents_pages(extracted.pages)
         self._pages = extracted.pages
         self._index = _build_index(extracted)
         document = Document(

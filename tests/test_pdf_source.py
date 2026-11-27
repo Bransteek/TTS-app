@@ -255,3 +255,31 @@ async def test_repeated_line_inside_the_body_is_kept(tmp_path):
     path = _novel_pdf(tmp_path / "n.pdf", pages, header="Mi Novela")
     _, chapter = await PdfSource().open(str(path))
     assert [p.text for p in chapter.paragraphs].count("Eh, vaya.") == 3
+
+
+async def test_contents_page_is_not_a_chapter_nor_read(tmp_path):
+    entries = [("Contenido", 22), ("Prólogo: El Comienzo", 16), ("Capítulo Uno: El Viaje", 16),
+               ("Epílogo: La Vuelta", 16)]
+    pages = [
+        entries,
+        [("Prólogo: El Comienzo", 18), (prose("Uno"), BODY)],
+        [("Capítulo Uno: El Viaje", 18), (prose("Dos"), BODY)],
+        [("Epílogo: La Vuelta", 18), (prose("Tres"), BODY)],
+    ]
+    source = PdfSource()
+    doc, first = await source.open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
+    assert [(c.title, c.locator) for c in doc.chapters] == [
+        ("Prólogo: El Comienzo", "pages:1-2"),
+        ("Capítulo Uno: El Viaje", "pages:3-3"),
+        ("Epílogo: La Vuelta", "pages:4-4"),
+    ]
+    assert [p.text.split()[0] for p in first.paragraphs] == ["Prólogo:", "Uno"]
+
+
+async def test_contents_page_in_body_size_is_not_read(tmp_path):
+    entries = [("Índice", BODY), ("Capítulo 1 .... 2", BODY), ("Capítulo 2 .... 3", BODY),
+               ("Capítulo 3 .... 4", BODY)]
+    pages = [entries] + [[(f"Capítulo {n}", 20), (prose(w), BODY)] for n, w in ((1, "Uno"), (2, "Dos"), (3, "Tres"))]
+    doc, first = await PdfSource().open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
+    assert [c.title for c in doc.chapters] == ["Capítulo 1", "Capítulo 2", "Capítulo 3"]
+    assert "...." not in first.text
