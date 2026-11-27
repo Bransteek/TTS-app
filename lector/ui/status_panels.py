@@ -43,7 +43,8 @@ class VoiceStatusMixin:
         self.activity_label.hide()
         self._set_piper_label(None)
         bar = self.statusBar()
-        for label in (self.activity_label, self.waiting_label, self.engine_label, self.edge_label, self.piper_label):
+        for label in (self.activity_label, self.waiting_label, self.engine_label,
+                      self.edge_label, self.piper_label):
             bar.addPermanentWidget(label)
 
     def _connect_voice(self) -> None:

@@ -73,8 +73,10 @@ def test_paste_reads_text(qtbot, make_window, ctl, monkeypatch):
     ctl.open_result = (make_doc(kind=SourceKind.TEXT, adapter="text"), make_chapter(), None)
     window = make_window(show=True)
     _accept_with(monkeypatch, "Hello there.")
+    window.url_edit.setText("https://example.com/previo")
     window.paste_button.click()
     wait_call(qtbot, ctl, "play", "doc-1", None)
+    assert window.url_edit.text() == "https://example.com/previo"
     assert [c[0] for c in ctl.calls] == ["open_text", "play"]
     assert ctl.calls[0] == ("open_text", "Hello there.")
 
@@ -112,3 +114,18 @@ def test_history_text_document_leaves_url_box(qtbot, make_window, ctl):
     doc.origin = "text:abc123"
     window._open_from_history(doc, make_progress(doc), None)
     assert window.url_edit.text() == "https://example.com/previo"
+
+
+def test_toggle_hidden_while_other_document_loads(qtbot, make_window, ctl):
+    window = make_window(show=True, translation=TOOLS)
+    window.test_bridge.document_sig.emit(make_doc(), _chapter(True))
+    assert window.translate_check.isVisible() and window.translated_label.isVisible()
+    window._play("doc-2", None)
+    wait_call(qtbot, ctl, "play", "doc-2", None)
+    assert not window.translate_check.isVisible()
+    assert not window.translated_label.isVisible()
+    assert not window.translate_check.isChecked()
+    window.test_bridge.document_sig.emit(make_doc(doc_id="doc-2"), _chapter(False))
+    assert window.translate_check.isVisible() and not window.translate_check.isChecked()
+    window.translate_check.click()
+    assert wait_call(qtbot, ctl, "set_translate") == ("set_translate", "doc-2", True)

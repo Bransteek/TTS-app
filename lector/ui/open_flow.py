@@ -323,6 +323,7 @@ class OpenFlowMixin:
         elección explícita (reanudar, historial) sí se manda.
         """
         self._session_doc = doc_id
+        self._sync_translation_widgets()  # hasta que llegue su documento, no muestra el anterior
         self._start_gen += 1
         self._clear_choice()  # una elección pendiente era de la lectura anterior
         self._confirm_after_leer = False

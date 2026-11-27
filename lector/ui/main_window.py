@@ -115,6 +115,8 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
 
         self._state = SessionState.IDLE
         self._session_doc: str | None = None  # documento de la sesión (play o document_sig)
+        self._toggle_doc: str | None = None  # documento al que pertenecen la insignia y la casilla
+        self._toggle_translated = False
         self._session_chapter: str | None = None  # capítulo que suena (document_sig)
         self._init_open_flow()
         self._init_voice_status()
@@ -444,19 +446,26 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
             self._clear_choice()  # los candidatos eran de otro documento o capítulo
         self.doc_title_label.setText(doc.title)
         self.chapter_label.setText(chapter.title)
-        self.translated_label.setVisible(chapter.translated)
-        self.translate_check.setVisible(self._translation is not None)
-        blocked = self.translate_check.blockSignals(True)
-        self.translate_check.setChecked(chapter.translated)
-        self.translate_check.blockSignals(blocked)
+        self._toggle_doc, self._toggle_translated = doc.doc_id, chapter.translated
+        self._sync_translation_widgets()
         # Cada vez que llega el documento: la lista puede traer capítulos nuevos.
         self.chapter_picker.set_chapters(doc.doc_id, doc.chapters, chapter.ref, chapter.title)
         self.preview.hide()
 
+    def _sync_translation_widgets(self) -> None:
+        """Insignia y casilla solo valen para el documento que llegó por `document_sig`."""
+        mine = self._toggle_doc is not None and self._toggle_doc == self._session_doc
+        translated = mine and self._toggle_translated
+        self.translated_label.setVisible(translated)
+        self.translate_check.setVisible(mine and self._translation is not None)
+        blocked = self.translate_check.blockSignals(True)
+        self.translate_check.setChecked(translated)
+        self.translate_check.blockSignals(blocked)
+
     @Slot(bool)
     def _on_translate_clicked(self, on: bool) -> None:
-        if self._session_doc is not None:
-            self._run(self._ctl.set_translate(self._session_doc, on))
+        if self._toggle_doc is not None and self._toggle_doc == self._session_doc:
+            self._run(self._ctl.set_translate(self._toggle_doc, on))
 
     @Slot(str)
     def _on_activity(self, text: str) -> None:
