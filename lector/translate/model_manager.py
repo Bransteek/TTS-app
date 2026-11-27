@@ -56,10 +56,16 @@ class TranslationModelManager:
         self.directory = Path(directory)
         self._transport = transport
         self._lock = asyncio.Lock()
+        self._downloading = False
 
     @property
     def model_dir(self) -> Path:
         return self.directory / MODEL_SUBDIR
+
+    @property
+    def downloading(self) -> bool:
+        """True mientras una descarga tiene el candado (la lee el hilo del trabajador)."""
+        return self._downloading
 
     def is_installed(self) -> bool:
         return (self.model_dir / "model" / "model.bin").is_file() and (
@@ -81,35 +87,47 @@ class TranslationModelManager:
     def delete(self) -> None:
         shutil.rmtree(self.model_dir, ignore_errors=True)
 
+    async def remove(self) -> None:
+        """Borra el modelo cuando no hay una descarga en curso (y bloquea las nuevas)."""
+        async with self._lock:
+            await asyncio.to_thread(self.delete)
+
     async def download(self, progress: Callable[[float], None] | None = None) -> None:
         async with self._lock:
-            if self.is_installed():
-                if progress:
-                    progress(1.0)
-                return
-            part = self.directory / _PART_NAME
-            tmp = self.directory / _TMP_NAME
-            cancel = threading.Event()
+            self._downloading = True
             try:
-                await self._fetch(part, progress)
-                task = asyncio.ensure_future(asyncio.to_thread(self._install, part, tmp, cancel))
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    # El hilo no se puede cancelar: se le avisa y se espera a que
-                    # termine antes de limpiar y de soltar el candado.
-                    cancel.set()
-                    while not task.done():
-                        try:
-                            await asyncio.shield(task)
-                        except BaseException:
-                            pass
-                    raise
+                await self._download_locked(progress)
             finally:
-                part.unlink(missing_ok=True)
-                shutil.rmtree(tmp, ignore_errors=True)
+                self._downloading = False
+
+    async def _download_locked(self, progress: Callable[[float], None] | None) -> None:
+        if self.is_installed():
             if progress:
                 progress(1.0)
+            return
+        part = self.directory / _PART_NAME
+        tmp = self.directory / _TMP_NAME
+        cancel = threading.Event()
+        try:
+            await self._fetch(part, progress)
+            task = asyncio.ensure_future(asyncio.to_thread(self._install, part, tmp, cancel))
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # El hilo no se puede cancelar: se le avisa y se espera a que
+                # termine antes de limpiar y de soltar el candado.
+                cancel.set()
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except BaseException:
+                        pass
+                raise
+        finally:
+            part.unlink(missing_ok=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+        if progress:
+            progress(1.0)
 
     async def _fetch(self, part: Path, progress) -> None:
         if httpx.URL(MODEL_URL).host != ALLOWED_HOST:

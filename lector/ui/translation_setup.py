@@ -9,7 +9,7 @@ import asyncio
 import concurrent.futures
 import logging
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
@@ -33,6 +33,7 @@ CONFIRM_DELETE = "¿Borrar el traductor? Se volverá a descargar (88 MB) cuando 
 DOWNLOAD_FAILED = (
     "No se pudo descargar el traductor. Revisa tu conexión a internet e inténtalo de nuevo."
 )
+DELETE_FAILED = "No se pudo borrar el traductor. Inténtalo de nuevo."
 HELP_TEXT = (
     "El traductor funciona en tu equipo, sin internet: convierte al español las obras "
     "en inglés antes de leerlas."
@@ -118,6 +119,11 @@ class TranslationPanel(QWidget):
         self._installed = False
         self._size = 0
         self._busy = False  # borrando
+        self._external = False  # descarga que no empezó este panel
+        self._poll = QTimer(self)
+        self._poll.setInterval(1000)
+        self._poll.timeout.connect(self._poll_state)  # ve la descarga automática del controlador
+        self._poll.start()
         self.loaded = False
 
         help_label = QLabel(HELP_TEXT)
@@ -147,20 +153,27 @@ class TranslationPanel(QWidget):
 
     # --- estado -------------------------------------------------------------------------
 
+    @Slot()
+    def _poll_state(self) -> None:
+        if not self._busy and not self._downloads.is_active():
+            self.refresh()
+
     def refresh(self) -> None:
         run_job(self._worker, self._read_state(), self._show_state, lambda _e: None)
 
-    async def _read_state(self) -> tuple[bool, int]:
+    async def _read_state(self) -> tuple[bool, int, bool]:
         manager = self._tools.manager
+        downloading = manager.downloading
 
         def read() -> tuple[bool, int]:
             installed = manager.is_installed()
             return installed, manager.installed_bytes() if installed else 0
 
-        return await asyncio.to_thread(read)
+        installed, size = await asyncio.to_thread(read)
+        return installed, size, downloading
 
-    def _show_state(self, state: tuple[bool, int]) -> None:
-        self._installed, size = state
+    def _show_state(self, state: tuple[bool, int, bool]) -> None:
+        self._installed, size, self._external = state
         self.loaded = True
         self._render(size)
 
@@ -171,6 +184,9 @@ class TranslationPanel(QWidget):
         if downloading:
             pct = int((self._downloads.fraction() or 0.0) * 100)
             self.status_label.setText(STATUS_DOWNLOADING.format(percent=pct))
+        elif self._external:
+            self.status_label.setText("Descargando…")
+            downloading = True
         elif self._installed:
             mb = max(1, round(self._size / 1_000_000))
             self.status_label.setText(STATUS_INSTALLED.format(mb=mb))
@@ -214,8 +230,8 @@ class TranslationPanel(QWidget):
         run_job(self._worker, self._delete(), self._deleted, self._delete_failed)
 
     async def _delete(self) -> None:
-        self._tools.translator.unload()
-        await asyncio.to_thread(self._tools.manager.delete)
+        await asyncio.to_thread(self._tools.translator.unload)  # espera un lote en curso
+        await self._tools.manager.remove()  # tras una descarga en curso, no durante
 
     def _deleted(self, _result) -> None:
         self._busy = False
@@ -223,8 +239,6 @@ class TranslationPanel(QWidget):
 
     def _delete_failed(self, exc: BaseException) -> None:
         self._busy = False
-        text = error_text(exc)
-        if text:
-            self.error_label.setText(text)
-            self.error_label.show()
+        self.error_label.setText(error_text(exc) or DELETE_FAILED)
+        self.error_label.show()
         self.refresh()

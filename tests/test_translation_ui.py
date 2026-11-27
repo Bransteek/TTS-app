@@ -1,6 +1,8 @@
 """Ventana: insignia «Traducido», interruptor, actividad y «Pegar texto…»."""
 from __future__ import annotations
 
+import asyncio
+
 from PySide6.QtWidgets import QDialog
 
 from lector.models import SourceKind
@@ -247,3 +249,23 @@ def test_delete_unloads_then_deletes(qtbot, tmp_path, worker, monkeypatch):
     qtbot.waitUntil(lambda: panel.status_label.text().startswith("No instalado"), timeout=WAIT_MS)
     assert order == ["unload", "delete"]
     assert tools.manager.is_installed() is False
+
+
+def test_panel_sees_download_started_elsewhere(qtbot, tmp_path, worker):
+    import threading
+
+    gate = threading.Event()
+
+    async def handler(request):
+        while not gate.is_set():
+            await asyncio.sleep(0.01)
+        return httpx.Response(200, content=make_zip(FILES))
+
+    tools = _tools(tmp_path, handler)
+    panel = _panel(qtbot, worker, tools)
+    panel._poll.setInterval(50)
+    worker.submit(tools.manager.download())  # como la descarga automática del controlador
+    qtbot.waitUntil(lambda: panel.status_label.text() == "Descargando…", timeout=WAIT_MS)
+    assert panel.download_button.isHidden() and panel.delete_button.isHidden()
+    gate.set()
+    qtbot.waitUntil(lambda: panel.status_label.text().startswith("Instalado ("), timeout=WAIT_MS)

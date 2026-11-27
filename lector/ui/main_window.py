@@ -113,6 +113,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self._chapters = ChapterRepo(settings.connection)
         self._voices = voices or VoicesCacheRepo(settings.connection)
         self._translation = translation
+        self._translator_dl: TranslatorDownloads | None = None
 
         self._state = SessionState.IDLE
         self._session_doc: str | None = None  # documento de la sesión (play o document_sig)
@@ -304,7 +305,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         """Descarga única del traductor: sobrevive al cierre de la configuración."""
         if self._translation is None:
             return None
-        if getattr(self, "_translator_dl", None) is None:
+        if self._translator_dl is None:
             self._translator_dl = TranslatorDownloads(self._worker, self._translation, self)
         return self._translator_dl
 

@@ -286,3 +286,51 @@ async def test_redirect_to_subdomain_allowed(tmp_path, package):
     manager = manager_for(tmp_path, handler)
     await manager.download()
     assert manager.is_installed()
+
+
+async def test_remove_waits_for_download(tmp_path, package):
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def handler(request):
+        started.set()
+        await gate.wait()
+        return httpx.Response(200, content=package)
+
+    manager = manager_for(tmp_path, handler)
+    download = asyncio.create_task(manager.download())
+    await started.wait()
+    assert manager.downloading
+    remove = asyncio.create_task(manager.remove())
+    await asyncio.sleep(0.05)
+    assert not remove.done()
+    gate.set()
+    await asyncio.gather(download, remove)
+    assert not manager.is_installed() and not manager.downloading
+    assert leftovers(manager) == []
+
+
+async def test_download_waits_for_remove_then_reinstalls(tmp_path, package, monkeypatch):
+    import threading
+
+    manager = manager_for(tmp_path, ok(package))
+    await manager.download()
+    release = threading.Event()
+    inside = threading.Event()
+    real = manager.delete
+
+    def slow_delete():
+        inside.set()
+        release.wait(2)
+        real()
+
+    monkeypatch.setattr(manager, "delete", slow_delete)
+    remove = asyncio.create_task(manager.remove())
+    await asyncio.to_thread(inside.wait, 2)
+    download = asyncio.create_task(manager.download())
+    await asyncio.sleep(0.05)
+    assert not download.done() and not manager.downloading
+    release.set()
+    await asyncio.gather(remove, download)
+    assert manager.is_installed()
+    assert leftovers(manager) == ["en_es"]
