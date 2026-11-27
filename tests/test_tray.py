@@ -19,6 +19,7 @@ from lector.ui.tray import (
     MAX_PENDING,
     RESTART_TEXT,
     STILL_READING,
+    TRANSLATOR_DOWNLOAD_NOTICE,
     WAITING_NOTICE,
     TrayController,
     draw_icon,
@@ -388,3 +389,21 @@ def test_waiting_for_connection_balloon_not_shown_to_a_present_user(qtbot, rig):
     rig.bridge.session_state_sig.emit("waiting_network")
     qtbot.waitUntil(lambda: "Esperando" in rig.fake.tooltip, timeout=WAIT_MS)
     assert rig.fake.messages == []
+
+
+def test_tray_tooltip_shows_activity(qtbot, rig):
+    rig.bridge.activity_sig.emit("Traduciendo…")
+    qtbot.waitUntil(lambda: "Traduciendo…" in rig.fake.tooltip, timeout=WAIT_MS)
+    rig.bridge.document_sig.emit(make_doc(), make_chapter(title="Capítulo 3"))
+    qtbot.waitUntil(lambda: rig.fake.tooltip == "La novela — Capítulo 3 · Traduciendo…",
+                    timeout=WAIT_MS)
+    rig.bridge.activity_sig.emit("")
+    qtbot.waitUntil(lambda: "Traduciendo" not in rig.fake.tooltip, timeout=WAIT_MS)
+
+
+def test_tray_balloon_when_download_starts_unattended(qtbot, rig):
+    rig.bridge.activity_sig.emit("Descargando el traductor… 10 %")
+    qtbot.waitUntil(lambda: bool(rig.fake.messages), timeout=WAIT_MS)
+    rig.bridge.activity_sig.emit("Descargando el traductor… 11 %")
+    qtbot.wait(100)
+    assert rig.fake.messages == [("Lector", TRANSLATOR_DOWNLOAD_NOTICE)]

@@ -1,7 +1,10 @@
 """Piezas del montaje: configuración de motores, base de datos y registro."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import subprocess
+import sys
 
 from lector.persistence.database import open_database
 from lector.persistence.repositories import SettingsRepo
@@ -74,3 +77,37 @@ def test_setup_logging_quiets_http_libraries(tmp_path):
         root.removeHandler(handler)
         handler.close()
         root.setLevel(level)
+
+
+def test_build_services_wires_translation(tmp_path):
+    from lector.services.app_builder import build_services
+    from lector.services.app_errors import ErrorGuard
+    from lector.translate import TranslationTools
+    from lector.translate.engine import LocalTranslator
+    from lector.translate.model_manager import TranslationModelManager
+    from lector.tts.piper_engine import PiperModelManager
+    from tests.fakes import FakeEdge, FakeOutput, FakePiper
+
+    conn = open_database(tmp_path / "lector.db")
+    manager = TranslationModelManager(tmp_path / "translate-models")
+    tools = TranslationTools(manager, LocalTranslator(manager.model_dir))
+
+    async def run():
+        return await build_services(
+            conn, SettingsRepo(conn), PiperModelManager(tmp_path / "voces"), object(),
+            ErrorGuard(), FakeOutput, lambda settings: None,
+            lambda settings, models: (FakeEdge(), FakePiper()), translation=tools,
+        )
+
+    services = asyncio.run(run())
+    deps = services.controller._deps
+    assert deps.translator is tools.translator
+    assert deps.translation_models is tools.manager
+    conn.close()
+
+
+def test_importing_the_app_does_not_load_ctranslate2():
+    code = ("import sys, lector.ui.app, lector.translate\n"
+            "assert 'ctranslate2' not in sys.modules")
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

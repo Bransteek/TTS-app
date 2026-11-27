@@ -50,6 +50,9 @@ from lector.services.audio_output import OutputFactory, default_output
 from lector.services.reading_controller import ReadingController, Repos
 from lector.services.sample_player import SamplePlayer
 from lector.services.worker import AsyncWorker, QtEventBridge, call_ui
+from lector.translate import TranslationTools
+from lector.translate.engine import LocalTranslator
+from lector.translate.model_manager import TRANSLATE_MODELS_DIRNAME, TranslationModelManager
 from lector.tts.piper_engine import PiperModelManager
 from lector.ui.main_window import MainWindow
 from lector.ui.open_flow import PLAYING_STATES
@@ -292,10 +295,14 @@ def build_app(
 
         settings = SettingsRepo(conn)
         models = PiperModelManager(root_dir / MODELS_DIRNAME)
+        translation_models = TranslationModelManager(root_dir / TRANSLATE_MODELS_DIRNAME)
+        translation = TranslationTools(
+            translation_models, LocalTranslator(translation_models.model_dir))
         output_factory = output_factory or default_output
         future = worker.submit(build_services(
             conn, settings, models, bridge, guard, output_factory,
             fetcher_factory or default_fetcher, engine_factory or default_engines,
+            translation,
         ))
         try:
             services = future.result(timeout=BUILD_TIMEOUT_S)
@@ -308,7 +315,8 @@ def build_app(
 
         controller = services.controller
         window = MainWindow(worker, bridge, controller, settings, models,
-                            documents=DocumentRepo(conn), voices=VoicesCacheRepo(conn))
+                            documents=DocumentRepo(conn), voices=VoicesCacheRepo(conn),
+                            translation=translation)
         sample = SamplePlayer(
             services.piper,
             output_factory=sample_output_factory(output_factory, services.audio_probe),

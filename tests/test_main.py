@@ -675,3 +675,13 @@ def test_second_launch_does_not_touch_the_first_instance_log(make_app, tmp_path)
     ctx.log_handler.flush()
     assert ctx.log_path.read_bytes() == before
     assert not (tmp_path / "lector.log.1").exists()
+
+
+def test_app_starts_without_ctranslate2_loaded(make_app):
+    import sys
+    if "ctranslate2" in sys.modules:
+        pytest.skip("otra prueba ya importó ctranslate2 en este proceso")
+    ctx, _built = make_app()
+    assert "ctranslate2" not in sys.modules
+    assert ctx.window._translation is not None
+    assert ctx.services.controller._deps.translator is ctx.window._translation.translator

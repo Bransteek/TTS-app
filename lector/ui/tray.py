@@ -32,6 +32,10 @@ APP_NAME = "Lector"
 MAX_PENDING = 20
 BALLOON_REPEAT_S = 30.0
 RESTART_TEXT = "Seguir leyendo"
+TRANSLATOR_DOWNLOAD_NOTICE = (
+    "Descargando el traductor (88 MB). La lectura empezará sola al terminar."
+)
+DOWNLOAD_ACTIVITY_PREFIX = "Descargando el traductor"
 WAITING_NOTICE = "Esperando conexión… La lectura seguirá sola cuando vuelva."
 
 # La sesión terminó (error, final o detenida): el botón vuelve a leer desde lo confirmado.
@@ -98,6 +102,8 @@ class TrayController(QObject):
         self._title = ""
         self._chapter = ""
         self._engine = ""
+        self._activity = ""
+        self._download_notified = False
         self._told_still_reading = False
         self._quitting = False
         self._clock = clock
@@ -113,6 +119,7 @@ class TrayController(QObject):
         bridge.document_sig.connect(self._on_document)
         bridge.sentence_sig.connect(self._on_sentence)
         bridge.notice_sig.connect(self._on_notice)
+        bridge.activity_sig.connect(self._on_activity)
         bridge.needs_choice_sig.connect(self._on_needs_choice)
         window.close_to_tray_requested.connect(self._on_close_to_tray)
         self.tray.activated.connect(self._on_activated)
@@ -186,7 +193,7 @@ class TrayController(QObject):
         self.tray.setIcon(self._paused_icon if paused else self._icon)
         where = " — ".join(part for part in (self._title, self._chapter) if part)
         status = WAITING_TEXT if self._state is SessionState.WAITING_NETWORK else self._engine
-        tip = " · ".join(part for part in (where, status) if part) or APP_NAME
+        tip = " · ".join(part for part in (where, status, self._activity) if part) or APP_NAME
         self.tray.setToolTip(tip)
 
     @Slot(str)
@@ -202,6 +209,17 @@ class TrayController(QObject):
             # En el juego solo se oye silencio: se avisa (una vez cada BALLOON_REPEAT_S).
             if not self._window.user_present():
                 self.notify("warn", WAITING_NOTICE)
+
+    @Slot(str)
+    def _on_activity(self, text: str) -> None:
+        self._activity = text
+        self._update_texts()
+        if not text.startswith(DOWNLOAD_ACTIVITY_PREFIX):
+            self._download_notified = False  # la próxima descarga vuelve a avisar
+        elif not self._download_notified:
+            self._download_notified = True
+            if not self._window.user_present():
+                self.notify("info", TRANSLATOR_DOWNLOAD_NOTICE)
 
     @Slot(str, str)
     def _on_engine_state(self, _state: str, active: str) -> None:

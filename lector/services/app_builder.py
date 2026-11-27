@@ -33,6 +33,7 @@ from lector.services.audio_output import (
     reinit_portaudio,
 )
 from lector.services.reading_controller import ControllerDeps, ReadingController, Repos
+from lector.translate import TranslationTools
 from lector.tts.edge_engine import EdgeEngine
 from lector.tts.engine_manager import EngineConfig, EngineManager
 from lector.tts.piper_engine import PiperEngine, PiperModelManager
@@ -148,6 +149,7 @@ async def build_services(
     output_factory: OutputFactory,
     fetcher_factory: FetcherFactory,
     engine_factory: EngineFactory,
+    translation: TranslationTools | None = None,
 ) -> Services:
     """En el bucle del trabajador: `AudioPlayer` y el controlador necesitan ese bucle."""
     loop = asyncio.get_running_loop()
@@ -175,7 +177,11 @@ async def build_services(
         max_seconds=float(settings.get("queue_max_seconds")),
     )
     controller = ReadingController(
-        ControllerDeps(fetcher, Repos.from_connection(conn), manager, player, settings),
+        ControllerDeps(
+            fetcher, Repos.from_connection(conn), manager, player, settings,
+            translator=translation.translator if translation else None,
+            translation_models=translation.manager if translation else None,
+        ),
         events,
     )
     return Services(fetcher, edge, piper, manager, player, controller, audio_failed, probe)
