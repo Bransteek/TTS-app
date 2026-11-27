@@ -287,3 +287,33 @@ class FakeSource:
 
     async def list_chapters(self) -> list:
         return [c.ref for c in self.chapters.values()]
+
+
+class FakeTranslator:
+    """Traductor falso: anota las llamadas, puede esperar un `gate` y fallar a demanda."""
+
+    def __init__(
+        self,
+        fn: Callable[[str], str] = str.upper,
+        gate: asyncio.Event | None = None,
+        failures: list[Exception] | None = None,
+    ):
+        self.fn = fn
+        self.gate = gate
+        self.failures = failures if failures is not None else []
+        self.calls: list[list[str]] = []
+        self.active = 0
+        self.max_active = 0
+
+    async def translate_paragraphs(self, paragraphs: list[str]) -> list[str]:
+        self.calls.append(list(paragraphs))
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            if self.gate is not None:
+                await self.gate.wait()
+            if self.failures:
+                raise self.failures.pop(0)
+            return [self.fn(p) if p else "" for p in paragraphs]
+        finally:
+            self.active -= 1

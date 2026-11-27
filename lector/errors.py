@@ -167,3 +167,19 @@ class EdgeVoiceUnavailable(LectorError):
         "La voz en línea elegida no está disponible. Elige otra voz en Configuración "
         "o instala una voz local."
     )
+
+
+class TranslationFailed(LectorError):
+    """La traducción local falló: la lectura se pausa en vez de leer inglés con voz española."""
+
+    user_message = (
+        "No se pudo traducir el capítulo. La lectura quedó en pausa; "
+        "pulsa «Reanudar» para intentarlo de nuevo."
+    )
+    recoverable = False
+
+
+TRANSLATOR_MISSING = "Falta el traductor. Pulsa «Reanudar» para descargarlo de nuevo."
+TRANSLATOR_DOWNLOAD_BROKEN = (
+    "La descarga del traductor llegó dañada. Pulsa «Reanudar» para volver a intentarlo."
+)
