@@ -115,10 +115,23 @@ def _close_last_quote(out: str) -> str:
     return out + "”"
 
 
-def detect_language(text: str) -> str | None:
+def _hits(text: str) -> tuple[int, int]:
+    """Palabras frecuentes en inglés y en español entre las primeras DETECT_WORDS."""
     words = [w.lower() for w in _WORD.findall(text)][:DETECT_WORDS]
     en = sum(1 for w in words if w in EN_WORDS)
     es = sum(1 for w in words if w in ES_WORDS)
+    return en, es
+
+
+def lean_language(text: str) -> str | None:
+    """Indicio débil para textos donde `detect_language` no decide (un prólogo corto):
+    "en" si hay alguna palabra frecuente inglesa y más que españolas; si no, None."""
+    en, es = _hits(text)
+    return "en" if en >= 1 and en > es else None
+
+
+def detect_language(text: str) -> str | None:
+    en, es = _hits(text)
     if en + es < MIN_HITS:
         return None
     ratio = en / (en + es)

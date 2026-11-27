@@ -49,7 +49,7 @@ from lector.services.navigator import ChapterNavigator, Localize, TextWrites
 from lector.services.progress_writer import ProgressWriter, make_record
 from lector.translate.engine import Translator
 from lector.translate.localize import localize
-from lector.translate.text import detect_language
+from lector.translate.text import detect_language, lean_language
 from lector.tts.base import AudioClip, clamp_speed
 from lector.tts.engine_manager import EngineManager, EngineState
 
@@ -985,25 +985,32 @@ class ReadingController:
                 return
             await self._fail(exc)
 
-    @staticmethod
-    def _page_start(chapter: Chapter, page: int | None) -> int:
+    def _page_start(self, chapter: Chapter, page: int | None) -> int:
         """Primera frase de `chapter` en la página `page` o después (0 sin página)."""
         if page is None:
             return 0
-        return next((s.index for s in chapter.sentences
-                     if s.page is not None and s.page >= page), 0)
+        for sentence in chapter.sentences:
+            at = self._page_of(chapter, sentence)
+            if at is not None and at >= page:
+                return sentence.index
+        return 0
 
     async def _decide(self, chapter: Chapter) -> Chapter:
         """Obra sin decidir: detecta el idioma de `chapter` y guarda la marca.
 
         Inglés: la sesión pasa a traducir y devuelve `chapter` traducido. Español: se
         queda en el original. Sin idioma claro (un separador, un capítulo vacío) no
-        decide: lo intentará con el capítulo siguiente.
+        decide: lo intentará con el capítulo siguiente. Un texto corto con más palabras
+        frecuentes inglesas que españolas cuenta como inglés.
         """
         session = self._session
         if session.translate is not None or self._deps.translator is None:
             return chapter
         language = detect_language(chapter.text)
+        if language is None:
+            # Pocas palabras (un prólogo, una nota del autor): nunca se lee inglés con la
+            # voz española, así que basta un indicio débil para traducir.
+            language = lean_language(chapter.text)
         if language is None:
             return chapter
         translate = language == "en"

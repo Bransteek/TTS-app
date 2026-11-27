@@ -3,6 +3,7 @@ from importlib import metadata
 from lector.translate.text import (
     balance_quotes,
     detect_language,
+    lean_language,
     has_letters,
     split_english,
     strip_format_chars,
@@ -87,3 +88,14 @@ def test_detect_language():
     assert detect_language("Hola. OK.") is None
     assert detect_language("***\n* * *") is None
     assert detect_language("") is None
+
+
+def test_lean_language():
+    assert detect_language("Prologue. The night was cold.") is None
+    assert lean_language("Prologue. The night was cold.") == "en"
+    assert lean_language("The man and the dog, el perro.") == "en"
+    assert lean_language("El perro y the dog con el gato.") is None  # más españolas
+    assert lean_language("Chapter 1 — Arthur") is None
+    assert lean_language("Hola. OK.") is None
+    assert lean_language("***\n* * *") is None
+    assert lean_language("") is None

@@ -515,3 +515,38 @@ async def test_detected_start_page_maps_to_translated_sentence(controller_rig):
     assert rig.events.sentences[0][2] == 3
     record = await rig.saved(PDF_ID)
     assert record.translated is True
+
+
+async def test_short_english_first_chapter_leans_english(controller_rig):
+    rig = _content_rig(controller_rig, _story(["Prologue.", "The night was cold."], ENGLISH),
+                       translator=FakeTranslator(),
+                       translation_models=FakeTranslationModels(installed=True))
+    await rig.start(story_ref(1).locator)
+    await rig.hear(2)
+
+    assert rig.repos.documents.get_translate(STORY_ID) is True
+    assert rig.events.sentences[0][1] == "PROLOGUE."
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+
+
+async def test_names_only_first_chapter_stays_undecided(controller_rig):
+    translator = FakeTranslator()
+    rig = _content_rig(controller_rig, _story(["Chapter 1 — Arthur"], ENGLISH),
+                       translator=translator,
+                       translation_models=FakeTranslationModels(installed=True))
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    rig.source.gate = asyncio.Event()  # el capítulo 2 aún no llega
+    await rig.play(STORY_ID)
+    await rig.hear(1)
+    await until(lambda: story_ref(2).locator in rig.source.loads)
+
+    assert rig.events.sentences[0][1] == "Chapter 1 — Arthur"  # tal cual
+    assert rig.repos.documents.get_translate(STORY_ID) is None
+    assert translator.calls == []
+
+    rig.source.gate.set()
+    await rig.hear(2)
+
+    assert rig.repos.documents.get_translate(STORY_ID) is True
+    assert rig.events.heard_at[1] == ("CAP 2", 0)
+    assert all(is_upper(s[1]) for s in rig.events.sentences[1:])
