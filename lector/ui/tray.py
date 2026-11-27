@@ -13,12 +13,13 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Slot
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap, QPolygonF
+from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from lector.errors import LectorError
 from lector.services.reading_controller import SessionState
 from lector.services.worker import AsyncWorker, QtEventBridge, call_ui
+from lector.ui import theme
 from lector.ui.main_window import MainWindow
 from lector.ui.open_flow import PLAYING_STATES
 from lector.ui.quit_flow import SHUTDOWN_TIMEOUT_S, WORKER_STOP_TIMEOUT_S, shutdown_and_stop
@@ -49,27 +50,34 @@ _LEVEL_ICONS = {
 
 
 def draw_icon(paused: bool = False, size: int = 64) -> QIcon:
-    """Círculo con un triángulo (leyendo) o con dos barras (en pausa), sin archivos."""
+    """Disco negro con aro y triángulo morados (leyendo) o barras lavanda (en pausa), sin archivos.
+
+    El disco negro se ve sobre una barra de menús clara y el aro morado, sobre una oscura.
+    """
+    accent = QColor(theme.TEXT_MUTED if paused else theme.ACCENT_HOVER)
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     try:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ring = size * 0.09
+        margin = size * 0.04 + ring / 2
+        disc = QRectF(margin, margin, size - 2 * margin, size - 2 * margin)
+        painter.setPen(QPen(accent, ring))
+        painter.setBrush(QColor(theme.BG))
+        painter.drawEllipse(disc)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#d98324") if paused else QColor("#2f7de1"))
-        margin = size * 0.04
-        painter.drawEllipse(QRectF(margin, margin, size - 2 * margin, size - 2 * margin))
-        painter.setBrush(QColor("white"))
+        painter.setBrush(accent)
         if paused:
-            bar_w, bar_h = size * 0.13, size * 0.42
+            bar_w, bar_h = size * 0.12, size * 0.38
             top = (size - bar_h) / 2
-            painter.drawRect(QRectF(size * 0.34, top, bar_w, bar_h))
-            painter.drawRect(QRectF(size * 0.53, top, bar_w, bar_h))
+            painter.drawRoundedRect(QRectF(size * 0.35, top, bar_w, bar_h), 2, 2)
+            painter.drawRoundedRect(QRectF(size * 0.53, top, bar_w, bar_h), 2, 2)
         else:
             painter.drawPolygon(QPolygonF([
-                QPointF(size * 0.38, size * 0.28),
-                QPointF(size * 0.38, size * 0.72),
-                QPointF(size * 0.74, size * 0.50),
+                QPointF(size * 0.40, size * 0.30),
+                QPointF(size * 0.40, size * 0.70),
+                QPointF(size * 0.72, size * 0.50),
             ]))
     finally:
         painter.end()

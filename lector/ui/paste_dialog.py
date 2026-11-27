@@ -19,6 +19,7 @@ class PasteTextDialog(QDialog):
         self.text_edit = QPlainTextEdit()
         self.read_button = QPushButton("Leer")
         self.read_button.setDefault(True)
+        self.read_button.setProperty("role", "primary")
         self.read_button.setEnabled(False)
         self.cancel_button = QPushButton("Cancelar")
         row = QHBoxLayout()

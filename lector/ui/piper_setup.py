@@ -177,11 +177,13 @@ class FirstRunBanner(QFrame):
         self.text_label.setWordWrap(True)
         self.error_label = QLabel()
         self.error_label.setWordWrap(True)
+        self.error_label.setProperty("role", "error")
         self.error_label.hide()
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.hide()
         self.download_button = QPushButton("Descargar")
+        self.download_button.setProperty("role", "primary")
         self.later_button = QPushButton("Ahora no")
         buttons = QHBoxLayout()
         buttons.addWidget(self.progress_bar, 1)
@@ -315,6 +317,9 @@ class PiperSetupPanel(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for column in (1, 2, 3):  # sin «…»: el texto de estas columnas es corto
+            self.table.horizontalHeader().setSectionResizeMode(
+                column, QHeaderView.ResizeMode.ResizeToContents)
         for row, model in enumerate(catalog):
             name_item = QTableWidgetItem(model["label"])
             name_item.setData(Qt.ItemDataRole.UserRole, model["name"])
@@ -336,10 +341,12 @@ class PiperSetupPanel(QWidget):
         self.cancel_button.hide()
         self.sample_button = QPushButton("Escuchar muestra")
         self.use_button = QPushButton("Usar")
+        self.use_button.setProperty("role", "primary")
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
         self.help_label = QLabel(HELP_TEXT)
         self.help_label.setWordWrap(True)
+        self.help_label.setProperty("role", "secondary")
         self.help_label.setTextFormat(Qt.TextFormat.PlainText)
 
         actions = QHBoxLayout()

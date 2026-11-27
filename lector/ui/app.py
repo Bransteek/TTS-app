@@ -59,6 +59,7 @@ from lector.ui.open_flow import PLAYING_STATES
 from lector.ui.quit_flow import WORKER_STOP_TIMEOUT_S, shutdown_and_stop
 from lector.ui.resume_dialog import where_text
 from lector.ui.single_instance import SingleInstance, default_server_name
+from lector.ui.theme import apply_theme
 from lector.ui.tray import TrayController, draw_icon
 
 log = logging.getLogger(__name__)
@@ -285,6 +286,7 @@ def build_app(
         previous_quit_on_last = app.quitOnLastWindowClosed()
         app.setQuitOnLastWindowClosed(False)
         app.setApplicationName(APP_NAME)
+        apply_theme(app)
         icon = draw_icon()
         app.setWindowIcon(icon)
 

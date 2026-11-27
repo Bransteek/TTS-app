@@ -36,6 +36,7 @@ class PlaybackControls(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.play_pause_button = _button("Leer")
+        self.play_pause_button.setProperty("role", "primary")
         self.stop_button = _button("Detener")
         self.prev_chapter_button = _button("⏮", "Capítulo anterior")
         self.prev_sentence_button = _button("◀◀", "Frase anterior")

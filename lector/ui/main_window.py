@@ -15,11 +15,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import QEvent, Qt, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QHideEvent, QPalette, QShowEvent
+from PySide6.QtGui import QAction, QCloseEvent, QHideEvent, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
-    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -53,6 +52,7 @@ from lector.ui.resume_dialog import ResumeDialog, ResumeOffer
 from lector.ui.settings_dialog import SettingsDialog, SettingsServices
 from lector.ui.translation_setup import TranslatorDownloads
 from lector.ui.status_panels import VoiceStatusMixin
+from lector.ui.theme import repolish
 
 log = logging.getLogger(__name__)
 
@@ -144,9 +144,8 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
 
     def _build(self) -> None:
         self.notice_label = QLabel()
+        self.notice_label.setObjectName("notice")  # aspecto según `level` (theme.py)
         self.notice_label.setWordWrap(True)
-        self.notice_label.setFrameShape(QFrame.Shape.StyledPanel)
-        self.notice_label.setMargin(6)
         self.notice_label.hide()
         self.relocate_button = QPushButton("Buscar el archivo…")
         self.relocate_button.hide()
@@ -162,6 +161,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self.history_button.setToolTip("Volver a una obra que ya estabas leyendo")
         self.read_button = QPushButton("Leer")
         self.read_button.setDefault(True)
+        self.read_button.setProperty("role", "primary")
         input_row = QHBoxLayout()
         input_row.addWidget(self.url_edit, 1)
         input_row.addWidget(self.open_file_button)
@@ -175,11 +175,13 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self.choice_panel.hide()
 
         self.doc_title_label = QLabel()
+        self.doc_title_label.setObjectName("docTitle")
         font = self.doc_title_label.font()
         font.setBold(True)
         self.doc_title_label.setFont(font)
         self.doc_title_label.setWordWrap(True)
         self.translated_label = QLabel(TRANSLATED_BADGE)
+        self.translated_label.setObjectName("badge")
         self.translated_label.hide()
         title_row = QHBoxLayout()
         title_row.addWidget(self.doc_title_label, 1)
@@ -189,6 +191,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self.chapter_label = QLabel()
         self.chapter_label.setWordWrap(True)
         self.sentence_label = QLabel()
+        self.sentence_label.setObjectName("sentence")  # el resaltado lo pinta la QSS
         self.sentence_label.setWordWrap(True)
         self.sentence_label.setTextFormat(Qt.TextFormat.PlainText)
         self.sentence_label.setMargin(10)
@@ -196,11 +199,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         big = self.sentence_label.font()
         big.setPointSizeF(big.pointSizeF() * 1.4)
         self.sentence_label.setFont(big)
-        palette = self.sentence_label.palette()
-        soft = palette.color(QPalette.ColorRole.Highlight)
-        soft.setAlpha(45)  # fondo suave sacado del color de resaltado del sistema
-        palette.setColor(QPalette.ColorRole.Window, soft)
-        self.sentence_label.setPalette(palette)
+        self._set_highlight(True)
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 1)
         self.progress_bar.setValue(0)
@@ -218,6 +217,8 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
 
         central = QWidget()
         layout = QVBoxLayout(central)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(10)
         # Hueco para avisos propios de la app (p. ej. el de primer arranque de T18): `add_top_banner`.
         self._banner_layout = QVBoxLayout()
         self._banner_layout.setContentsMargins(0, 0, 0, 0)
@@ -355,8 +356,15 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self.controls.set_skip_seconds(int(values["skip_seconds"]))
         highlight = values["highlight_sentence"]
         self._highlight = True if highlight is None else bool(highlight)
-        self.sentence_label.setAutoFillBackground(self._highlight)
+        self._set_highlight(self._highlight)
         self.settings_loaded = True
+
+    def _set_highlight(self, on: bool) -> None:
+        """Fondo de la frase que se lee: lo pinta la QSS (`QLabel#sentence[highlight]`)."""
+        self.sentence_label.setAutoFillBackground(on)
+        if self.sentence_label.property("highlight") != on:
+            self.sentence_label.setProperty("highlight", on)
+            repolish(self.sentence_label)
 
     def _on_load_failed(self, exc: BaseException) -> None:
         self.settings_loaded = True  # la ventana sigue usable con los valores por defecto
@@ -404,6 +412,8 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         font.setBold(level in ("warn", "error"))
         self.notice_label.setFont(font)
         self.notice_label.setText(message)
+        self.notice_label.setProperty("level", level)
+        repolish(self.notice_label)
         self.notice_label.show()
         self._hide_relocate(keep_offer=self._relocating)  # solo el aviso de archivo movido lo ofrece
         self._notice_level = level
@@ -497,7 +507,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         if chapter_title:
             self.chapter_label.setText(chapter_title)
         self.sentence_label.setText(text)
-        self.sentence_label.setAutoFillBackground(self._highlight)
+        self._set_highlight(self._highlight)
         self.progress_bar.setRange(0, max(1, total))
         self.progress_bar.setValue(min(index + 1, max(1, total)))
 

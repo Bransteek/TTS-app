@@ -192,6 +192,7 @@ class SettingsDialog(QDialog):
         bold = self.dalia_label.font()
         bold.setBold(True)
         self.dalia_label.setFont(bold)
+        self.dalia_label.setProperty("role", "warn")
         self.dalia_label.hide()
         self.voices_status = QLabel()
         self.voices_status.setWordWrap(True)
@@ -229,6 +230,7 @@ class SettingsDialog(QDialog):
         form.addRow(self.restart_group)
         note = QLabel(LATER_NOTE)
         note.setWordWrap(True)
+        note.setProperty("role", "secondary")
         form.addRow(note)
         return page
 
@@ -254,6 +256,7 @@ class SettingsDialog(QDialog):
         question = QLabel(PURGE_QUESTION)
         question.setWordWrap(True)
         self.purge_button = QPushButton("Borrar el texto guardado")
+        self.purge_button.setProperty("role", "danger")
         self.keep_button = QPushButton("Conservarlo")
         purge_row = QHBoxLayout()
         purge_row.addStretch(1)

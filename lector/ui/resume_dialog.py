@@ -93,6 +93,7 @@ class ResumeDialog(QDialog):
         self.start_button = QPushButton("Empezar desde el principio")
         self.choose_button = QPushButton("Elegir capítulo o página")
         self.continue_button.setDefault(True)
+        self.continue_button.setProperty("role", "primary")
         if not doc.chapters:
             self.choose_button.setEnabled(False)
             self.choose_button.setToolTip("Esta web no tiene un índice de capítulos.")

@@ -100,6 +100,7 @@ class PreviewPanel(QFrame):
         scroll.setMaximumHeight(160)
         self.next_label = QLabel()
         self.next_label.setWordWrap(True)
+        self.next_label.setProperty("role", "secondary")
         self.prefix_label = QLabel("Prefijo de la obra")
         self.prefix_edit = QLineEdit()
         self.prefix_edit.setToolTip(
@@ -107,11 +108,13 @@ class PreviewPanel(QFrame):
         )
         self.prefix_error_label = _bold(QLabel())
         self.prefix_error_label.setWordWrap(True)
+        self.prefix_error_label.setProperty("role", "error")
         self.chapter_list_label = QLabel("Empezar por:")
         self.chapter_list = QListWidget()
         self.chapter_list.setMaximumHeight(140)
         self.hint_label = QLabel()
         self.hint_label.setWordWrap(True)
+        self.hint_label.setProperty("role", "secondary")
         self._prefix_shown = ""
         self._doc: Document | None = None
         for widget in (self.prefix_label, self.prefix_edit, self.prefix_error_label,
@@ -208,6 +211,7 @@ class ChoicePanel(QFrame):
         self.list.setMaximumHeight(140)
         self.choose_button = QPushButton("Seguir por este capítulo")
         self.choose_button.setEnabled(False)
+        self.choose_button.setProperty("role", "primary")
         self._refs: list[ChapterRef] = []
 
         layout = QVBoxLayout(self)

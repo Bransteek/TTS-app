@@ -77,6 +77,7 @@ class HistoryDialog(QDialog):
         self._on_error = on_error
 
         self.status_label = QLabel("Cargando…")
+        self.status_label.setProperty("role", "secondary")
         self.table = QTableWidget(0, len(HEADERS))
         self.table.setHorizontalHeaderLabels(HEADERS)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -92,7 +93,9 @@ class HistoryDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addWidget(self.status_label)
         layout.addWidget(self.table)
-        layout.addWidget(QLabel("Haz doble clic en un documento para abrirlo."))
+        hint = QLabel("Haz doble clic en un documento para abrirlo.")
+        hint.setProperty("role", "secondary")
+        layout.addWidget(hint)
 
         # La consulta va al hilo de trabajo: la interfaz nunca toca la base de datos.
         job = asyncio.to_thread(_load, documents, chapters)
