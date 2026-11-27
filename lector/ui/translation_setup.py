@@ -123,7 +123,6 @@ class TranslationPanel(QWidget):
         self._poll = QTimer(self)
         self._poll.setInterval(1000)
         self._poll.timeout.connect(self._poll_state)  # ve la descarga automática del controlador
-        self._poll.start()
         self.loaded = False
 
         help_label = QLabel(HELP_TEXT)
@@ -152,6 +151,15 @@ class TranslationPanel(QWidget):
         self.refresh()
 
     # --- estado -------------------------------------------------------------------------
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._poll.start()  # solo mira mientras la pestaña se ve
+        self.refresh()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._poll.stop()
+        super().hideEvent(event)
 
     @Slot()
     def _poll_state(self) -> None:

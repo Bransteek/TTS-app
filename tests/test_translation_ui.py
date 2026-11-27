@@ -264,8 +264,24 @@ def test_panel_sees_download_started_elsewhere(qtbot, tmp_path, worker):
     tools = _tools(tmp_path, handler)
     panel = _panel(qtbot, worker, tools)
     panel._poll.setInterval(50)
+    panel.show()
     worker.submit(tools.manager.download())  # como la descarga automática del controlador
     qtbot.waitUntil(lambda: panel.status_label.text() == "Descargando…", timeout=WAIT_MS)
     assert panel.download_button.isHidden() and panel.delete_button.isHidden()
     gate.set()
     qtbot.waitUntil(lambda: panel.status_label.text().startswith("Instalado ("), timeout=WAIT_MS)
+
+
+def test_poll_runs_only_while_panel_visible(qtbot, tmp_path, worker, monkeypatch):
+    tools = _tools(tmp_path)
+    panel = _panel(qtbot, worker, tools)
+    assert not panel._poll.isActive()
+    panel.show()
+    assert panel._poll.isActive()
+    panel.hide()
+    assert not panel._poll.isActive()
+    calls: list[int] = []
+    monkeypatch.setattr(panel, "refresh", lambda: calls.append(1))
+    panel._poll.setInterval(10)
+    qtbot.wait(100)
+    assert calls == []
