@@ -202,3 +202,56 @@ def test_default_caps():
 
     assert mod._MAX_FILE_BYTES == 500 * 1024 * 1024
     assert mod._MAX_PAGES == 5000
+
+
+# --- PDF reales de novelas ligeras (traducciones hechas con Word) ---
+
+
+def _novel_pdf(path, pages, *, header=None, header_y=66.0, footer=None, landscape=()):
+    """PDF a mano: cada página es una lista de (texto, tamaño) en bloques separados.
+
+    El encabezado va con insert_text en la línea base `header_y`: el rabo de las letras
+    puede asomar fuera del margen aunque la línea esté en él. Las páginas de
+    `landscape` (desde 1) son apaisadas, como una ilustración a doble página.
+    """
+    doc = pymupdf.open()
+    for number, items in enumerate(pages, start=1):
+        w, h = (842, 595) if number in landscape else (595, 842)
+        page = doc.new_page(width=w, height=h)
+        if header:
+            page.insert_text((50, header_y), header, fontsize=11)
+        if footer:
+            page.insert_text((50, h - 30), footer, fontsize=11)
+        y = 100.0
+        for text, size in items:
+            rows = sum(1 + len(part) // 60 for part in text.split("\n"))
+            height = 20 + size * 1.4 * rows
+            page.insert_textbox(pymupdf.Rect(50, y, w - 50, y + height), text, fontsize=size)
+            y += height + 8
+    doc.save(path)
+    doc.close()
+    return path
+
+
+async def test_running_header_whose_descenders_leave_the_margin(tmp_path):
+    pages = [[(prose(n), BODY)] for n in ("Uno", "Dos", "Tres", "Cuatro")]
+    path = _novel_pdf(tmp_path / "n.pdf", pages, header="Mi Novela – Volumen 4", footer="Traducciones")
+    _, chapter = await PdfSource().open(str(path))
+    assert "Mi Novela" not in chapter.text and "Traducciones" not in chapter.text
+    assert [p.text.split()[0] for p in chapter.paragraphs] == ["Uno", "Dos", "Tres", "Cuatro"]
+
+
+async def test_running_header_on_a_landscape_page(tmp_path):
+    pages = [[(prose(n), BODY)] for n in ("Uno", "Dos", "Tres", "Cuatro")]
+    path = _novel_pdf(tmp_path / "n.pdf", pages, header="Mi Novela – Volumen 4", landscape=(3,))
+    _, chapter = await PdfSource().open(str(path))
+    assert "Mi Novela" not in chapter.text
+    assert [p.text.split()[0] for p in chapter.paragraphs] == ["Uno", "Dos", "Tres", "Cuatro"]
+
+
+async def test_repeated_line_inside_the_body_is_kept(tmp_path):
+    """Una frase que se repite en muchas páginas pero no está arriba ni abajo se lee."""
+    pages = [[(prose(n), BODY), ("Eh, vaya.", BODY), (prose("Fin"), BODY)] for n in ("Uno", "Dos", "Tres")]
+    path = _novel_pdf(tmp_path / "n.pdf", pages, header="Mi Novela")
+    _, chapter = await PdfSource().open(str(path))
+    assert [p.text for p in chapter.paragraphs].count("Eh, vaya.") == 3

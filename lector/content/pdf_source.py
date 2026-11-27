@@ -48,8 +48,7 @@ def file_doc_id(path: Path) -> tuple[str, str]:
 class _Line:
     text: str
     size: float
-    y0: float
-    y1: float
+    baseline: float  # la caja de la línea no sirve: hay fuentes con ascendentes enormes
 
 
 @dataclass
@@ -108,7 +107,7 @@ def _read_page(page: pymupdf.Page) -> _Page:
             if not text:
                 continue
             size = max(s["size"] for s in spans)
-            lines.append(_Line(text, round(size, 1), line["bbox"][1], line["bbox"][3]))
+            lines.append(_Line(text, round(size, 1), spans[0]["origin"][1]))
         if lines:
             blocks.append(lines)
     return _Page(page.number + 1, page.rect.height, blocks)
@@ -124,7 +123,7 @@ def _is_scanned(pages: list[_Page]) -> bool:
 
 
 def _in_margin(line: _Line, height: float) -> bool:
-    return line.y1 <= height * _MARGIN_RATIO or line.y0 >= height * (1 - _MARGIN_RATIO)
+    return line.baseline <= height * _MARGIN_RATIO or line.baseline >= height * (1 - _MARGIN_RATIO)
 
 
 def _strip_running_lines(pages: list[_Page]) -> None:
@@ -143,13 +142,20 @@ def _strip_running_lines(pages: list[_Page]) -> None:
     threshold = max(2, math.ceil(_REPEAT_RATIO * len(pages)))
     repeated = {key for key, count in seen.items() if count >= threshold}
     for page in pages:
+        # En una página apaisada el encabezado cae fuera del margen, pero sigue siendo
+        # la primera línea de la página.
+        baselines = [line.baseline for block in page.blocks for line in block]
+        edges = {min(baselines), max(baselines)} if baselines else set()
         kept = []
         for block in page.blocks:
             lines = [
                 line
                 for line in block
                 if not _ONLY_NUMBER.match(line.text)
-                and not (_in_margin(line, page.height) and _normalize(line.text) in repeated)
+                and not (
+                    (_in_margin(line, page.height) or line.baseline in edges)
+                    and _normalize(line.text) in repeated
+                )
             ]
             if lines:
                 kept.append(lines)
