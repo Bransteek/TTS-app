@@ -240,3 +240,50 @@ async def test_no_localize_unchanged(repo):
     got = await nav.get(ref(1))
     assert got.translated is False
     assert got.text == "Texto del capítulo 1."
+
+
+def last_with_text(i: int, body: str, *, nxt: int | None = None):
+    from lector.content.segmenter import build_chapter_text
+    from lector.models import Chapter
+    text, paras, sents = build_chapter_text([(body, None)])
+    return Chapter(ref(i), f"Cap {i}", text, paras, sents, ref(nxt) if nxt else None, None, [])
+
+
+async def test_reload_unchanged_reuses_translation(repo):
+    source = FakeSource(chain(1))
+    translator = FakeTranslator()
+    nav = translating_nav(source, repo, translator, kind=SourceKind.URL)
+    events = []
+    nav.on_translating = events.append
+    last = await nav.get(ref(1))
+    assert await nav.next_of(last) is None  # revisa sin traducir de nuevo
+    assert len(translator.calls) == 1
+    assert events == [True, False]
+    # Se publica el capítulo 2: el 1 no cambia, solo su «siguiente».
+    source.chapters[ref(1).locator] = chapter(1, nxt=2)
+    source.chapters[ref(2).locator] = chapter(2, prev=1)
+    nxt = await nav.next_of(last)
+    assert nxt.ref == ref(2)
+    assert texts_sent(translator) == ["Texto del capítulo 1.", "Texto del capítulo 2."]
+    again = await nav.get(ref(1))
+    assert again.translated is True
+    assert again.text == "TEXTO DEL CAPÍTULO 1."
+    assert again.next_ref == ref(2)
+    assert last.next_ref is None  # la copia en caché no se modificó en su sitio
+    assert len(translator.calls) == 2
+
+
+async def test_reload_changed_text_translates_again(repo):
+    source = FakeSource({ref(1).locator: last_with_text(1, "Primera versión.")})
+    translator = FakeTranslator()
+    nav = translating_nav(source, repo, translator, kind=SourceKind.URL)
+    last = await nav.get(ref(1))
+    source.chapters[ref(1).locator] = last_with_text(1, "Versión corregida.", nxt=2)
+    source.chapters[ref(2).locator] = chapter(2, prev=1)
+    await nav.next_of(last)
+    assert texts_sent(translator) == [
+        "Primera versión.", "Versión corregida.", "Texto del capítulo 2.",
+    ]
+    again = await nav.get(ref(1))
+    assert again.text == "VERSIÓN CORREGIDA."
+    assert again.next_ref == ref(2)

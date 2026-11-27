@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -86,6 +87,8 @@ class ChapterNavigator:
         self._sleep = sleep
         self._localize = localize
         self._cache: OrderedDict[str, Chapter] = OrderedDict()
+        # locator final -> huella del original de una traducción en caché (ver `_reload`).
+        self._sources: dict[str, tuple] = {}
         self._cache_size = prefetch_ahead + 2
         # locator pedido -> locator final, cuando una redirección los distingue.
         self._alias: dict[str, str] = {}
@@ -227,9 +230,23 @@ class ChapterNavigator:
         return fresh.next_ref
 
     async def _reload(self, ref: ChapterRef) -> Chapter:
-        fresh = await self._source.load_chapter(ref)
-        await self._persist(fresh)
-        return await self._admit(fresh, ref.locator, foreground=True)
+        async with self._locked(ref.locator):
+            fresh = await self._source.load_chapter(ref)
+            await self._persist(fresh)
+            final = fresh.ref.locator
+            cached = self._cache.get(final)
+            if (cached is not None and cached.translated
+                    and self._sources.get(final) == _fingerprint(fresh)):
+                # El texto no cambió: basta con la navegación nueva, sin volver a traducir.
+                updated = dataclasses.replace(
+                    cached,
+                    next_ref=fresh.next_ref,
+                    prev_ref=fresh.prev_ref,
+                    next_candidates=list(fresh.next_candidates),
+                )
+                self._remember(updated, ref.locator, source=_fingerprint(fresh))
+                return updated
+            return await self._admit(fresh, ref.locator, foreground=True)
 
     @asynccontextmanager
     async def _locked(self, locator: str) -> AsyncIterator[None]:
@@ -265,7 +282,7 @@ class ChapterNavigator:
 
     async def _admit(self, original: Chapter, requested: str, foreground: bool) -> Chapter:
         """Único punto que traduce: pasa el original al modo del navegador y lo recuerda."""
-        chapter = original
+        chapter, source = original, None
         if self._localize is not None:
             if foreground:
                 self._notify_translating(True)
@@ -274,7 +291,8 @@ class ChapterNavigator:
             finally:
                 if foreground:
                     self._notify_translating(False)
-        self._remember(chapter, requested)
+            source = _fingerprint(original)
+        self._remember(chapter, requested, source=source)
         return chapter
 
     async def _read_stored(self, locator: str) -> Chapter | None:
@@ -295,14 +313,20 @@ class ChapterNavigator:
         except LectorError as exc:
             log.warning("No se pudo guardar el capítulo %s: %s", chapter.ref.locator, exc)
 
-    def _remember(self, chapter: Chapter, requested: str) -> None:
+    def _remember(self, chapter: Chapter, requested: str, source: tuple | None = None) -> None:
+        """Guarda en caché; `source` es la huella del original si `chapter` es su traducción."""
         final = chapter.ref.locator
         if requested != final:
             self._alias[requested] = final
         self._cache[final] = chapter
         self._cache.move_to_end(final)
+        if source is None:
+            self._sources.pop(final, None)
+        else:
+            self._sources[final] = source
         while len(self._cache) > self._cache_size:
-            self._cache.popitem(last=False)
+            evicted, _ = self._cache.popitem(last=False)
+            self._sources.pop(evicted, None)
 
     def _notify(self, waiting: bool) -> None:
         try:
@@ -371,3 +395,8 @@ class ChapterNavigator:
             self.prefetch_errors.append(exc)
         except Exception:
             log.exception("La precarga de capítulos falló")
+
+
+def _fingerprint(chapter: Chapter) -> tuple:
+    """Lo que se traduce de un original: si no cambia, la traducción sigue valiendo."""
+    return chapter.title, tuple((p.text, p.page) for p in chapter.paragraphs)
