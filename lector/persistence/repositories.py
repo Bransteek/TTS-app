@@ -63,6 +63,7 @@ class ProgressRecord:
     piper_voice: str
     speed: float
     session_state: str
+    translated: bool = False
 
 
 class _Repo:
@@ -138,6 +139,17 @@ class DocumentRepo(_Repo):
             )
 
         self._run(op)
+
+    def get_translate(self, doc_id: str) -> bool | None:
+        """Marca de traducción de la obra: None = sin decidir, True = sí, False = no."""
+        row = self._run(lambda c: c.execute(
+            "SELECT translate FROM documents WHERE doc_id=?", (doc_id,)).fetchone())
+        return None if row is None or row[0] is None else bool(row[0])
+
+    def set_translate(self, doc_id: str, value: bool | None) -> None:
+        self._run(lambda c: c.execute(
+            "UPDATE documents SET translate=? WHERE doc_id=?",
+            (None if value is None else int(value), doc_id)))
 
     @staticmethod
     def _row_to_doc(row: sqlite3.Row | tuple) -> Document:
@@ -215,7 +227,7 @@ class DocumentRepo(_Repo):
 _PROGRESS_FIELDS = (
     "doc_id, kind, origin, title, last_read_at, chapter_index, chapter_locator, chapter_url, "
     "page, paragraph_index, sentence_index, char_offset, last_chunk_id, edge_voice, "
-    "piper_voice, speed, session_state"
+    "piper_voice, speed, session_state, translated"
 )
 _PROGRESS_COLS_P = ", ".join(f"p.{f.strip()}" for f in _PROGRESS_FIELDS.split(","))
 
@@ -226,7 +238,7 @@ def _row_to_progress(r) -> ProgressRecord:
         position=Position(chapter_index=r[5], chapter_locator=r[6], paragraph_index=r[9],
                           sentence_index=r[10], char_offset=r[11], page=r[8]),
         chapter_url=r[7], last_chunk_id=r[12], edge_voice=r[13], piper_voice=r[14],
-        speed=r[15], session_state=r[16],
+        speed=r[15], session_state=r[16], translated=bool(r[17]),
     )
 
 
@@ -300,7 +312,8 @@ class ChapterRepo(_Repo):
         """Borra el texto guardado de todos los documentos (títulos y progreso se quedan)."""
         self._run(lambda c: c.execute(
             "UPDATE chapters SET text=NULL, paragraphs_json=NULL "
-            "WHERE text IS NOT NULL OR paragraphs_json IS NOT NULL"))
+            "WHERE (text IS NOT NULL OR paragraphs_json IS NOT NULL) "
+            "AND doc_id NOT IN (SELECT doc_id FROM documents WHERE kind='text')"))
 
 
 class ProgressRepo(_Repo):
@@ -310,12 +323,12 @@ class ProgressRepo(_Repo):
         def op(c: sqlite3.Connection) -> None:
             c.execute(
                 f"""INSERT OR REPLACE INTO progress({_PROGRESS_FIELDS})
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (rec.doc_id, str(rec.kind), rec.origin, rec.title, rec.last_read_at,
                  pos.chapter_index, pos.chapter_locator, rec.chapter_url, pos.page,
                  pos.paragraph_index, pos.sentence_index, pos.char_offset,
                  rec.last_chunk_id, rec.edge_voice, rec.piper_voice, rec.speed,
-                 rec.session_state),
+                 rec.session_state, int(rec.translated)),
             )
 
         self._run(op)

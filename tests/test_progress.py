@@ -285,3 +285,16 @@ def test_delete_if_unread_keeps_documents_with_progress(conn):
 
     assert docs.delete_if_unread(doc.doc_id) is False
     assert docs.get(doc.doc_id) is not None
+
+
+def test_progress_translated_roundtrip(conn):
+    DocumentRepo(conn).upsert(make_doc(), None, 10, 1.0)
+    repo = ProgressRepo(conn)
+    assert make_record().translated is False
+    rec = make_record(translated=True)
+    repo.save(rec)
+    assert repo.get("doc1").translated is True
+    assert repo.latest().translated is True
+    assert DocumentRepo(conn).list_recent()[0][1].translated is True
+    repo.save(make_record(translated=False))
+    assert repo.get("doc1").translated is False

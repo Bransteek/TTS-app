@@ -25,7 +25,8 @@ from lector.ui.resume_dialog import where_text
 
 log = logging.getLogger(__name__)
 
-KIND_TEXT = {SourceKind.URL: "Web", SourceKind.PDF: "PDF", SourceKind.EPUB: "EPUB"}
+KIND_TEXT = {SourceKind.URL: "Web", SourceKind.PDF: "PDF", SourceKind.EPUB: "EPUB",
+             SourceKind.TEXT: "Texto"}
 HEADERS = ("Título", "Tipo", "Capítulo", "Fecha")
 
 

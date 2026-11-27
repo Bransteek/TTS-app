@@ -9,6 +9,7 @@ class SourceKind(StrEnum):
     URL = "url"
     PDF = "pdf"
     EPUB = "epub"
+    TEXT = "text"
 
 
 @dataclass(frozen=True)

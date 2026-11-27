@@ -31,6 +31,7 @@ def make_record(
     piper_voice: str,
     speed: float,
     session_state: str,
+    translated: bool = False,
 ) -> ProgressRecord:
     return ProgressRecord(
         doc_id=doc.doc_id,
@@ -45,6 +46,7 @@ def make_record(
         piper_voice=piper_voice,
         speed=speed,
         session_state=session_state,
+        translated=translated,
     )
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import sqlite3
 import threading
 import time
@@ -29,6 +30,53 @@ CREATE TABLE IF NOT EXISTS chunk_log(
 CREATE TABLE IF NOT EXISTS voices_cache(
     id INTEGER PRIMARY KEY CHECK(id=1), voices_json TEXT, fetched_at REAL);
 """
+
+log = logging.getLogger(__name__)
+
+# Paso n (1-based) lleva la base de la versión n-1 a la n. Nunca se edita un paso ya publicado.
+MIGRATIONS: list[str] = [
+    "ALTER TABLE documents ADD COLUMN translate INTEGER NULL; "
+    "ALTER TABLE progress ADD COLUMN translated INTEGER NOT NULL DEFAULT 0",
+]
+SCHEMA_VERSION = len(MIGRATIONS)
+
+
+def _user_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Aplica en orden los pasos pendientes; cada uno con su `user_version` en una transacción.
+
+    `executescript` haría commit implícito, así que cada sentencia se ejecuta a mano dentro
+    de un BEGIN IMMEDIATE explícito (el DDL de SQLite es transaccional). Dentro del bloqueo
+    se vuelve a leer la versión, de modo que dos procesos no aplican el mismo paso.
+    """
+    current = _user_version(conn)
+    if current > SCHEMA_VERSION:
+        log.warning("La base de datos es de una versión más nueva (%d > %d); no se modifica",
+                    current, SCHEMA_VERSION)
+        return
+    previous = conn.isolation_level
+    conn.isolation_level = None  # control manual de transacciones
+    try:
+        for step in range(current + 1, SCHEMA_VERSION + 1):
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if _user_version(conn) >= step:
+                    conn.execute("ROLLBACK")
+                    continue
+                for statement in MIGRATIONS[step - 1].split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {step}")
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    finally:
+        conn.isolation_level = previous
 
 
 class LectorConnection(sqlite3.Connection):
@@ -62,6 +110,7 @@ def _connect(path: Path) -> LectorConnection:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
         conn.executescript(SCHEMA)
+        migrate(conn)
         row = conn.execute("PRAGMA quick_check").fetchone()
         if not row or row[0] != "ok":
             raise _QuickCheckFailed("quick_check failed")
