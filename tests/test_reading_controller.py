@@ -18,7 +18,7 @@ from lector.paths import data_dir
 from lector.security.http_client import SafeFetcher
 from lector.errors import AUDIO_OUTPUT_LOST
 from lector.services.reading_controller import (
-    CHAPTER_FINISHED, OUTPUT_RETRY_DELAYS_S, STALL_TIMEOUT_S, SessionState, resume_sentence,
+    CHAPTER_FINISHED, FIRST_CHAPTER, NO_MORE_CHAPTERS, OUTPUT_RETRY_DELAYS_S, STALL_TIMEOUT_S, SessionState, resume_sentence,
 )
 from lector.tts.engine_manager import EngineState
 from tests.controller_rig import (
@@ -1501,3 +1501,149 @@ async def test_reopening_without_a_list_keeps_the_known_one(controller_rig):
     await asyncio.wait_for(rig.ctl.next_chapter(), WAIT_S)
 
     assert rig.events.documents[-1][0].chapters == refs[:3]
+
+
+# --- capítulo siguiente, anterior o elegido sin lectura en marcha y sin red ---------------
+
+
+def ambiguous_after_first(rig) -> None:
+    """El capítulo 1 no dice cuál sigue: al acabarlo se pide elegir entre el 2 y el 3."""
+    first = rig.source.chapters[story_ref(1).locator]
+    first.next_ref = None
+    first.next_candidates = [story_ref(2), story_ref(3)]
+
+
+async def test_next_chapter_after_the_end_during_outage_waits_visibly_then_reads(controller_rig):
+    rig = story_rig(controller_rig, chapters=3, sentences=2, prefetch_ahead=0)
+    await completed_after_first_chapter(rig)
+    rig.source.failures = Outage(PageUnreachable())
+
+    jump = asyncio.create_task(rig.ctl.next_chapter())
+    await until(lambda: rig.ctl.state is S.WAITING_NETWORK)  # se ve «Esperando conexión…»
+    assert not jump.done()
+    rig.source.failures = []  # vuelve la red
+
+    await asyncio.wait_for(jump, WAIT_S)
+    await rig.hear(1)
+    assert rig.events.heard_at[-1] == ("Cap 2", 0)
+    assert rig.ctl.state is S.READING
+
+
+async def test_choose_next_during_outage_waits_visibly_then_reads_and_remembers(controller_rig):
+    rig = story_rig(controller_rig, chapters=3, sentences=2, prefetch_ahead=0)
+    ambiguous_after_first(rig)
+    await rig.start(story_ref(1).locator)
+    await rig.hear(2)
+    await until(lambda: rig.ctl.state is S.NEEDS_ATTENTION)
+    rig.source.failures = Outage(PageUnreachable())
+
+    choice = asyncio.create_task(rig.ctl.choose_next(story_ref(3)))  # elegido desde la bandeja
+    await until(lambda: rig.ctl.state is S.WAITING_NETWORK)
+    assert not choice.done()
+    rig.source.failures = []
+
+    await asyncio.wait_for(choice, WAIT_S)
+    await rig.hear(1)
+    assert rig.events.heard_at[-1] == ("Cap 3", 0)
+    assert rig.ctl.state is S.READING
+    stored = rig.repos.chapters.get_text(STORY_ID, story_ref(1).locator)
+    assert stored.next_ref.locator == story_ref(3).locator  # la elección queda recordada
+
+
+async def test_prev_chapter_after_the_end_during_outage_waits_visibly_then_reads(controller_rig):
+    rig = story_rig(controller_rig, chapters=3, sentences=2, prefetch_ahead=0)
+    await asyncio.wait_for(rig.ctl.set_continuous(False), WAIT_S)
+    await rig.start(story_ref(2).locator)  # el capítulo 1 nunca se cargó
+    await rig.hear(2)
+    await until(lambda: rig.ctl.state is S.COMPLETED)
+    rig.source.failures = Outage(PageUnreachable())
+
+    jump = asyncio.create_task(rig.ctl.prev_chapter())
+    await until(lambda: rig.ctl.state is S.WAITING_NETWORK)
+    assert not jump.done()
+    rig.source.failures = []
+
+    await asyncio.wait_for(jump, WAIT_S)
+    await rig.hear(1)
+    assert rig.events.heard_at[-1] == ("Cap 1", 0)
+    assert rig.ctl.state is S.READING
+
+
+async def test_stop_cancels_a_next_chapter_waiting_after_the_end(controller_rig):
+    rig = story_rig(controller_rig, chapters=3, sentences=2, prefetch_ahead=0)
+    await completed_after_first_chapter(rig)
+    rig.source.failures = Outage(PageUnreachable())
+    jump = asyncio.create_task(rig.ctl.next_chapter())
+    await until(lambda: rig.ctl.state is S.WAITING_NETWORK)
+
+    await rig.stop()
+
+    assert await asyncio.wait_for(jump, WAIT_S) is None  # terminó sin error
+    assert rig.ctl.state is S.STOPPED and lector_tasks() == []
+    heard = len(rig.events.sentences)
+    rig.source.failures = []  # la red vuelve: el salto cancelado no lee nada
+    await settle()
+    assert rig.ctl.state is S.STOPPED
+    assert len(rig.events.sentences) == heard
+    assert rig.stored().position.chapter_locator == story_ref(1).locator
+
+
+async def test_play_cancels_a_choice_waiting_for_the_network(controller_rig):
+    rig = story_rig(controller_rig, chapters=3, sentences=2, prefetch_ahead=0)
+    ambiguous_after_first(rig)
+    await rig.start(story_ref(1).locator)
+    await rig.hear(2)
+    await until(lambda: rig.ctl.state is S.NEEDS_ATTENTION)
+    rig.source.failures = Outage(PageUnreachable())
+    choice = asyncio.create_task(rig.ctl.choose_next(story_ref(3)))
+    await until(lambda: rig.ctl.state is S.WAITING_NETWORK)
+
+    await rig.play(STORY_ID, Position(1, story_ref(1).locator, 0, 0, 0, None))
+
+    assert await asyncio.wait_for(choice, WAIT_S) is None
+    await rig.hear(1)
+    assert rig.events.heard_at[-1] == ("Cap 1", 0)  # manda el play() más nuevo
+    stored = rig.repos.chapters.get_text(STORY_ID, story_ref(1).locator)
+    assert stored.next_ref is None  # la elección cancelada no se recuerda
+
+
+async def test_next_chapter_after_the_end_that_cannot_load_returns_to_completed(controller_rig):
+    """La espera se vio, pero el capítulo no sirve: vuelve «terminado», con aviso."""
+    rig = story_rig(controller_rig, chapters=3, sentences=2, prefetch_ahead=0)
+    await completed_after_first_chapter(rig)
+    rig.source.failures = Outage(PageUnreachable())
+    jump = asyncio.create_task(rig.ctl.next_chapter())
+    await until(lambda: rig.ctl.state is S.WAITING_NETWORK)
+
+    rig.source.failures = [DamagedDocument()]
+
+    await asyncio.wait_for(jump, WAIT_S)
+    assert rig.ctl.state is S.COMPLETED  # no se queda «Esperando conexión…» para siempre
+    assert rig.events.notices[-1][0] == "warn"
+    assert rig.ctl._active is False
+
+
+async def test_next_chapter_after_the_last_one_only_warns(controller_rig):
+    rig = story_rig(controller_rig, chapters=1, sentences=2)
+    await rig.start(story_ref(1).locator)
+    await rig.hear(2)
+    await until(lambda: rig.ctl.state is S.COMPLETED)
+    before = len(rig.events.states)
+
+    await asyncio.wait_for(rig.ctl.next_chapter(), WAIT_S)
+
+    assert rig.events.notices[-1] == ("info", NO_MORE_CHAPTERS)
+    assert rig.ctl.state is S.COMPLETED and rig.events.states[before:] == []
+
+
+async def test_prev_chapter_from_the_first_one_after_the_end_only_warns(controller_rig):
+    rig = story_rig(controller_rig, chapters=1, sentences=2)
+    await rig.start(story_ref(1).locator)
+    await rig.hear(2)
+    await until(lambda: rig.ctl.state is S.COMPLETED)
+    before = len(rig.events.states)
+
+    await asyncio.wait_for(rig.ctl.prev_chapter(), WAIT_S)
+
+    assert rig.events.notices[-1] == ("info", FIRST_CHAPTER)
+    assert rig.ctl.state is S.COMPLETED and rig.events.states[before:] == []

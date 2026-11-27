@@ -19,7 +19,8 @@ import asyncio
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import StrEnum, auto
 from typing import Any, Protocol
@@ -304,6 +305,10 @@ class ReadingController:
         self._epoch = 0  # cambia con cada salto, play o stop
         self._shown_locator: str | None = None
         self._nav_tasks: set[asyncio.Task] = set()  # navegaciones manuales en curso
+        # Saltos manuales pedidos sin lectura en marcha, y el estado al que se vuelve si
+        # ninguno salta (ver _visible_wait).
+        self._idle_jumps = 0
+        self._idle_state: SessionState | None = None
 
         # Componentes del estado de sesión.
         self._active = False  # hay productor o audio de la sesión pendiente
@@ -474,22 +479,23 @@ class ReadingController:
             return
         current, epoch, nav = base[0], self._epoch, self._session.nav
         nav.reset_visited(current.ref)  # un salto manual nunca es un ciclo por sí solo
-        try:
-            nxt = await self._navigate(nav.next_of(current))
-        except AmbiguousNextChapter as exc:
-            self._notice("warn", exc.user_message)
-            self._emit("on_needs_choice", list(exc.candidates))
-            return
-        except LectorError as exc:
-            self._notice("warn", exc.user_message)
-            return
-        if nxt is _ABORTED:
-            return
-        if nxt is None:
-            self._notice("info", NO_MORE_CHAPTERS)
-            return
-        self._chapter_index(nxt, hint=self._chapter_index(current) + 1)
-        await self._jump(nxt, epoch)
+        with self._visible_wait():
+            try:
+                nxt = await self._navigate(nav.next_of(current))
+            except AmbiguousNextChapter as exc:
+                self._notice("warn", exc.user_message)
+                self._emit("on_needs_choice", list(exc.candidates))
+                return
+            except LectorError as exc:
+                self._notice("warn", exc.user_message)
+                return
+            if nxt is _ABORTED:
+                return
+            if nxt is None:
+                self._notice("info", NO_MORE_CHAPTERS)
+                return
+            self._chapter_index(nxt, hint=self._chapter_index(current) + 1)
+            await self._jump(nxt, epoch)
 
     async def prev_chapter(self) -> None:
         if not self._controllable():
@@ -498,18 +504,19 @@ class ReadingController:
         if base is None:
             return
         current, epoch = base[0], self._epoch
-        try:
-            previous = await self._navigate(self._session.nav.prev_of(current))
-        except LectorError as exc:
-            self._notice("warn", exc.user_message)
-            return
-        if previous is _ABORTED:
-            return
-        if previous is None:
-            self._notice("info", FIRST_CHAPTER)
-            return
-        self._chapter_index(previous, hint=self._chapter_index(current) - 1)
-        await self._jump(previous, epoch)
+        with self._visible_wait():
+            try:
+                previous = await self._navigate(self._session.nav.prev_of(current))
+            except LectorError as exc:
+                self._notice("warn", exc.user_message)
+                return
+            if previous is _ABORTED:
+                return
+            if previous is None:
+                self._notice("info", FIRST_CHAPTER)
+                return
+            self._chapter_index(previous, hint=self._chapter_index(current) - 1)
+            await self._jump(previous, epoch)
 
     async def go_to_chapter(self, doc_id: str, locator: str, index: int | None = None) -> bool:
         """Salta al principio del capítulo `locator` de `doc_id` (el desplegable).
@@ -566,16 +573,17 @@ class ReadingController:
             return
         base = self._base()
         current, epoch = (base[0] if base else None), self._epoch
-        try:
-            chapter = await self._navigate(self._session.nav.get(ref))
-        except LectorError as exc:
-            self._notice("warn", exc.user_message)
-            return
-        if chapter is _ABORTED:
-            return
-        if current is not None and current.ref.locator != chapter.ref.locator:
-            await self._remember_next(current, chapter.ref)
-        await self._jump(chapter, epoch)
+        with self._visible_wait():
+            try:
+                chapter = await self._navigate(self._session.nav.get(ref))
+            except LectorError as exc:
+                self._notice("warn", exc.user_message)
+                return
+            if chapter is _ABORTED:
+                return
+            if current is not None and current.ref.locator != chapter.ref.locator:
+                await self._remember_next(current, chapter.ref)
+            await self._jump(chapter, epoch)
 
     async def set_voice(
         self, edge_voice: str | None, piper_voice: str | None, apply_now: bool
@@ -1064,6 +1072,29 @@ class ReadingController:
         finally:
             self._nav_tasks.discard(task)
 
+    @contextmanager
+    def _visible_wait(self) -> Iterator[None]:
+        """Un salto manual pedido sin lectura en marcha (terminada, con error o esperando
+        una elección) que espera la red se ve: WAITING_NETWORK, no «terminado».
+
+        Si al final no salta (no hay capítulo, falla, o stop() o play() lo cancelan) y
+        nada cambió el estado, vuelve el de antes. Con lectura en marcha no hace nada:
+        la espera ya se ve por la sesión.
+        """
+        if self._active:
+            yield
+            return
+        if not self._idle_jumps:
+            self._idle_state = self._state
+        self._idle_jumps += 1
+        try:
+            yield
+        finally:
+            self._idle_jumps -= 1
+            if (not self._idle_jumps and not self._active and self._idle_state is not None
+                    and self._state is SessionState.WAITING_NETWORK):
+                self._set_state(self._idle_state)
+
     async def _cancel_navigation(self) -> None:
         tasks = [t for t in self._nav_tasks if not t.done()]
         for task in tasks:
@@ -1334,6 +1365,10 @@ class ReadingController:
 
     def _refresh(self) -> None:
         if not self._active:
+            # Sin sesión en marcha solo se ve la espera de un salto manual (_visible_wait);
+            # al volver la red sigue así hasta que el salto lance la lectura.
+            if self._idle_jumps and self._nav_waits:
+                self._set_state(SessionState.WAITING_NETWORK)
             return
         if self._paused:
             state = SessionState.PAUSED
