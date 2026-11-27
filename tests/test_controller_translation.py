@@ -682,8 +682,8 @@ async def test_manual_jump_translation_failure_stays(controller_rig):
     assert rig.ctl.state is SessionState.READING
 
 
-
 async def test_resume_after_first_failure_keeps_start_page(controller_rig):
+    # Cubre la condición `_shown_locator` de _relaunch_held: se relanza _last_launch.
     translator = FakeTranslator(fn=lambda p: p.upper() + " EXTRA.",
                                 failures=[TranslationFailed()])
     rig = _english_pdf_rig(controller_rig, translator)
@@ -698,3 +698,23 @@ async def test_resume_after_first_failure_keeps_start_page(controller_rig):
     assert rig.events.sentences[0][1] == "HE WAS IN THE HOUSE WITH HIS DOG."  # la página 2
     record = await rig.saved(PDF_ID)
     assert (record.position.page, record.translated) == (2, True)
+
+
+async def test_resume_after_decide_failure_continues_with_next_chapter(controller_rig):
+    models = FakeTranslationModels(
+        installed=False, failures=[TranslationFailed(TRANSLATOR_DOWNLOAD_BROKEN)])
+    rig = _content_rig(controller_rig, _story(["Chapter 1 — Arthur"], ENGLISH),
+                       translator=FakeTranslator(), translation_models=models)
+    await rig.start(story_ref(1).locator)
+    await rig.hear(1)
+    await until(lambda: rig.ctl.state is SessionState.PAUSED and rig.events.notices)
+    assert ("warn", TRANSLATOR_DOWNLOAD_BROKEN) in rig.events.notices
+
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at == [("Cap 1", 0), ("CAP 2", 0)]
+    assert models.downloads == 2
+    record = await rig.saved()
+    assert record.position.chapter_locator == story_ref(2).locator
+    assert record.translated is True

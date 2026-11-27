@@ -932,13 +932,22 @@ class ReadingController:
             if self._session.translate:
                 await self._ensure_translator()
             nav = self._session.nav
-            if isinstance(target, Chapter):
-                chapter = await nav.adopt(target)
+            queued = (isinstance(target, Chapter) and not launch.show
+                      and 0 < len(target.sentences) <= launch.sentence)
+            if queued:
+                # Capítulo ya encolado entero (se relanza tras una pausa, p. ej. si falló
+                # traducir el siguiente): solo sirve para buscar el siguiente. No se
+                # traduce ni se vuelve a empezar aunque el modo de la sesión ya sea otro;
+                # la marca conserva el modo en que se contó.
+                chapter = target
             else:
-                chapter = await nav.get(target)
-            chapter = await self._decide(chapter)
-            nav = self._session.nav  # pudo rehacerse al decidir el modo de lectura
-            if launch.saved_translated != bool(self._session.translate):
+                if isinstance(target, Chapter):
+                    chapter = await nav.adopt(target)
+                else:
+                    chapter = await nav.get(target)
+                chapter = await self._decide(chapter)
+                nav = self._session.nav  # pudo rehacerse al decidir el modo de lectura
+            if not queued and launch.saved_translated != bool(self._session.translate):
                 # Frase contada en el otro modo: no casa, se empieza el capítulo (o la página).
                 log.info("La posición se contó en otro modo de lectura; el capítulo empieza "
                          "de nuevo")
