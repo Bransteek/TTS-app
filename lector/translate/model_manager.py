@@ -136,18 +136,25 @@ class TranslationModelManager:
             async with httpx.AsyncClient(
                 timeout=_TIMEOUT, follow_redirects=True, transport=self._transport
             ) as client:
-                async with client.stream("GET", MODEL_URL) as resp:
+                # Sin compresión: el tamaño anunciado y los bytes contados son los del cable.
+                headers = {"Accept-Encoding": "identity"}
+                async with client.stream("GET", MODEL_URL, headers=headers) as resp:
                     if resp.url.scheme != "https" or not _allowed_host(resp.url.host):
                         raise _broken()
                     if resp.status_code >= 500:
                         raise PageUnreachable()
                     if resp.status_code >= 400:
                         raise _broken()
-                    length = int(resp.headers.get("content-length") or 0)
+                    try:
+                        length = max(0, int(resp.headers.get("content-length") or 0))
+                    except ValueError:
+                        length = 0  # tamaño desconocido: el tope sigue valiendo
                     if length > MAX_DOWNLOAD_BYTES:
                         raise _broken()
                     total = length or MODEL_BYTES
-                    got = 0
+                    encoding = resp.headers.get("content-encoding", "").strip().lower()
+                    encoded = encoding not in ("", "identity")
+                    got = decoded = 0
                     try:
                         self.directory.mkdir(parents=True, exist_ok=True)
                         fh = open(part, "wb")
@@ -155,8 +162,11 @@ class TranslationModelManager:
                         raise _broken() from exc
                     with fh:
                         async for data in resp.aiter_bytes(65536):
-                            got += len(data)
-                            if got > MAX_DOWNLOAD_BYTES:
+                            decoded += len(data)
+                            # Se compara con length lo recibido por el cable: si el servidor
+                            # comprimió pese a pedir «identity», los bytes sin descomprimir.
+                            got = resp.num_bytes_downloaded if encoded else decoded
+                            if max(got, decoded) > MAX_DOWNLOAD_BYTES:
                                 raise _broken()
                             try:
                                 fh.write(data)

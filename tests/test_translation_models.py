@@ -334,3 +334,37 @@ async def test_download_waits_for_remove_then_reinstalls(tmp_path, package, monk
     await asyncio.gather(remove, download)
     assert manager.is_installed()
     assert leftovers(manager) == ["en_es"]
+
+
+async def test_gzip_encoded_download_installs(tmp_path, package):
+    import gzip
+    wire = gzip.compress(package)
+    seen: list[str | None] = []
+
+    def handler(request):
+        seen.append(request.headers.get("accept-encoding"))
+        async def body():  # por trozos, como llega de la red
+            for i in range(0, len(wire), 100):
+                yield wire[i:i + 100]
+
+        return httpx.Response(
+            200, headers={"content-encoding": "gzip", "content-length": str(len(wire))},
+            stream=_Stream(body()),
+        )
+
+    manager = manager_for(tmp_path, handler)
+    await asyncio.wait_for(manager.download(), 5)
+    assert manager.is_installed()
+    assert seen == ["identity"]
+
+
+async def test_malformed_content_length_is_unknown(tmp_path, package):
+    async def body():
+        yield package
+
+    def handler(request):
+        return httpx.Response(200, headers={"content-length": "abc"}, stream=_Stream(body()))
+
+    manager = manager_for(tmp_path, handler)
+    await manager.download()
+    assert manager.is_installed()
