@@ -39,9 +39,11 @@ class VoiceStatusMixin:
         self.piper_label.setTextFormat(Qt.TextFormat.RichText)
         self.waiting_label = QLabel(WAITING_TEXT)
         self.waiting_label.hide()
+        self.activity_label = QLabel()
+        self.activity_label.hide()
         self._set_piper_label(None)
         bar = self.statusBar()
-        for label in (self.waiting_label, self.engine_label, self.edge_label, self.piper_label):
+        for label in (self.activity_label, self.waiting_label, self.engine_label, self.edge_label, self.piper_label):
             bar.addPermanentWidget(label)
 
     def _connect_voice(self) -> None:

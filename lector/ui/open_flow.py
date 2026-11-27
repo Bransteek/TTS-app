@@ -20,10 +20,11 @@ from PySide6.QtWidgets import QApplication, QFileDialog
 
 from lector.content.generic_web import set_prefix_override
 from lector.errors import FileMovedOrChanged
-from lector.models import Chapter, ChapterRef, Document, Position
+from lector.models import Chapter, ChapterRef, Document, Position, SourceKind
 from lector.persistence.repositories import ProgressRecord, SettingsRepo
 from lector.services.recovery import relocate_and_store
 from lector.services.reading_controller import SessionState
+from lector.ui.paste_dialog import PasteTextDialog
 from lector.ui.preview_panel import validate_prefix
 from lector.ui.resume_dialog import ResumeChoice, chapter_with_page
 
@@ -131,6 +132,16 @@ class OpenFlowMixin:
         if path:
             self.url_edit.setText(path)
             self._open(path, autoplay=False)
+
+    def _on_paste_clicked(self) -> None:
+        dialog = PasteTextDialog(self)
+        with self.own_native_dialog():
+            accepted = dialog.exec() == PasteTextDialog.DialogCode.Accepted
+        text = dialog.text() if accepted else ""
+        dialog.deleteLater()
+        if accepted and text.strip():
+            self._start_open("Texto pegado", self._ctl.open_text(text), autoplay=True,
+                             confirmed=True)
 
     # --- archivo movido: volver a localizarlo -------------------------------------------------
 
@@ -291,6 +302,7 @@ class OpenFlowMixin:
         self._opening = busy
         self.read_button.setEnabled(not busy)
         self.open_file_button.setEnabled(not busy)
+        self.paste_button.setEnabled(not busy)
         if busy:
             self.statusBar().showMessage("Abriendo…")
         else:
@@ -522,7 +534,8 @@ class OpenFlowMixin:
         self._start_gen += 1
         self._open_gen += 1  # lo que se estuviera abriendo ya no vale: manda el historial
         self._set_opening(False)
-        self.url_edit.setText(doc.origin)
+        if doc.kind is not SourceKind.TEXT:  # el origen de un texto pegado es un hash, no una URL
+            self.url_edit.setText(doc.origin)
         self.preview.hide()
         self._preview = None
         if progress is not None:

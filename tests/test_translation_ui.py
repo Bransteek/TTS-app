@@ -1,0 +1,114 @@
+"""Ventana: insignia «Traducido», interruptor, actividad y «Pegar texto…»."""
+from __future__ import annotations
+
+from PySide6.QtWidgets import QDialog
+
+from lector.models import SourceKind
+from lector.ui.paste_dialog import PasteTextDialog
+from tests.test_ui import (
+    WAIT_MS,
+    ctl,  # noqa: F401
+    conn,  # noqa: F401
+    make_chapter,
+    make_doc,
+    make_progress,
+    make_window,  # noqa: F401
+    wait_call,
+    worker,  # noqa: F401
+)
+
+TOOLS = object()  # basta con que no sea None
+
+
+def _chapter(translated: bool):
+    chapter = make_chapter()
+    chapter.translated = translated
+    return chapter
+
+
+def test_badge_and_toggle_follow_chapter(qtbot, make_window, ctl):
+    window = make_window(show=True, translation=TOOLS)
+    assert window.translated_label.text() == "Traducido del inglés"
+    assert window.translate_check.text() == "Leer traducido al español"
+    window.test_bridge.document_sig.emit(make_doc(), _chapter(True))
+    assert window.translated_label.isVisible()
+    assert window.translate_check.isVisible()
+    assert window.translate_check.isChecked()
+    window.test_bridge.document_sig.emit(make_doc(), _chapter(False))
+    assert not window.translated_label.isVisible()
+    assert window.translate_check.isVisible()
+    assert not window.translate_check.isChecked()
+    assert not [c for c in ctl.calls if c[0] == "set_translate"]
+
+
+def test_toggle_calls_set_translate(qtbot, make_window, ctl):
+    window = make_window(show=True, translation=TOOLS)
+    window.test_bridge.document_sig.emit(make_doc(), _chapter(True))
+    window.translate_check.click()
+    assert wait_call(qtbot, ctl, "set_translate") == ("set_translate", "doc-1", False)
+
+
+def test_toggle_hidden_without_translation(qtbot, make_window):
+    window = make_window(show=True)
+    assert not window.translate_check.isVisible()
+    window.test_bridge.document_sig.emit(make_doc(), _chapter(True))
+    assert not window.translate_check.isVisible()
+
+
+def test_activity_shown_in_status_bar(qtbot, make_window):
+    window = make_window(show=True)
+    window.test_bridge.activity_sig.emit("Descargando el traductor… 42 %")
+    assert window.activity_label.text() == "Descargando el traductor… 42 %"
+    assert window.activity_label.isVisible()
+    window.test_bridge.activity_sig.emit("")
+    assert not window.activity_label.isVisible()
+
+
+def _accept_with(monkeypatch, text):
+    monkeypatch.setattr(PasteTextDialog, "exec", lambda self: (
+        self.text_edit.setPlainText(text), QDialog.DialogCode.Accepted)[1])
+
+
+def test_paste_reads_text(qtbot, make_window, ctl, monkeypatch):
+    ctl.open_result = (make_doc(kind=SourceKind.TEXT, adapter="text"), make_chapter(), None)
+    window = make_window(show=True)
+    _accept_with(monkeypatch, "Hello there.")
+    window.paste_button.click()
+    wait_call(qtbot, ctl, "play", "doc-1", None)
+    assert [c[0] for c in ctl.calls] == ["open_text", "play"]
+    assert ctl.calls[0] == ("open_text", "Hello there.")
+
+
+def test_paste_cancel_does_nothing(qtbot, make_window, ctl, monkeypatch):
+    window = make_window(show=True)
+    monkeypatch.setattr(PasteTextDialog, "exec", lambda self: QDialog.DialogCode.Rejected)
+    window.paste_button.click()
+    qtbot.wait(100)
+    assert ctl.calls == []
+
+
+def test_paste_button_disabled_while_opening(qtbot, make_window):
+    window = make_window(show=True)
+    window._set_opening(True)
+    assert not window.paste_button.isEnabled()
+    window._set_opening(False)
+    assert window.paste_button.isEnabled()
+
+
+def test_paste_dialog_read_needs_text(qtbot):
+    dialog = PasteTextDialog()
+    qtbot.addWidget(dialog)
+    assert dialog.windowTitle() == "Pegar texto"
+    assert not dialog.read_button.isEnabled()
+    dialog.text_edit.setPlainText("Hola")
+    assert dialog.read_button.isEnabled()
+    assert dialog.text() == "Hola"
+
+
+def test_history_text_document_leaves_url_box(qtbot, make_window, ctl):
+    window = make_window(show=True)
+    window.url_edit.setText("https://example.com/previo")
+    doc = make_doc(kind=SourceKind.TEXT, adapter="text")
+    doc.origin = "text:abc123"
+    window._open_from_history(doc, make_progress(doc), None)
+    assert window.url_edit.text() == "https://example.com/previo"

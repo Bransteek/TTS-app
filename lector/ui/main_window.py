@@ -18,6 +18,7 @@ from PySide6.QtCore import QEvent, Qt, Signal, Slot
 from PySide6.QtGui import QAction, QCloseEvent, QHideEvent, QPalette, QShowEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -40,6 +41,7 @@ from lector.persistence.repositories import (
 from lector.services.reading_controller import SessionState
 from lector.services.sample_player import SamplePlayer
 from lector.services.worker import AsyncWorker, QtEventBridge, call_ui
+from lector.translate import TranslationTools
 from lector.tts.piper_engine import PiperModelManager
 from lector.ui.chapter_picker import ChapterPicker
 from lector.ui.history_dialog import HistoryDialog
@@ -53,6 +55,8 @@ from lector.ui.status_panels import VoiceStatusMixin
 
 log = logging.getLogger(__name__)
 
+TRANSLATED_BADGE = "Traducido del inglés"
+TRANSLATE_TOGGLE = "Leer traducido al español"
 GENERIC_ERROR = (
     "Ocurrió un problema inesperado. La lectura se ha pausado y tu progreso está guardado."
 )
@@ -97,6 +101,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         *,
         documents: DocumentRepo | None = None,
         voices: VoicesCacheRepo | None = None,
+        translation: TranslationTools | None = None,
     ):
         super().__init__()
         self._worker = worker
@@ -106,6 +111,7 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self._documents = documents or DocumentRepo(settings.connection)
         self._chapters = ChapterRepo(settings.connection)
         self._voices = voices or VoicesCacheRepo(settings.connection)
+        self._translation = translation
 
         self._state = SessionState.IDLE
         self._session_doc: str | None = None  # documento de la sesión (play o document_sig)
@@ -147,11 +153,13 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText("Pega la URL de un capítulo o de la novela")
         self.open_file_button = QPushButton("Abrir PDF/EPUB…")
+        self.paste_button = QPushButton("Pegar texto…")
         self.read_button = QPushButton("Leer")
         self.read_button.setDefault(True)
         input_row = QHBoxLayout()
         input_row.addWidget(self.url_edit, 1)
         input_row.addWidget(self.open_file_button)
+        input_row.addWidget(self.paste_button)
         input_row.addWidget(self.read_button)
 
         self.preview = PreviewPanel()
@@ -164,6 +172,13 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         font.setBold(True)
         self.doc_title_label.setFont(font)
         self.doc_title_label.setWordWrap(True)
+        self.translated_label = QLabel(TRANSLATED_BADGE)
+        self.translated_label.hide()
+        title_row = QHBoxLayout()
+        title_row.addWidget(self.doc_title_label, 1)
+        title_row.addWidget(self.translated_label)
+        self.translate_check = QCheckBox(TRANSLATE_TOGGLE)
+        self.translate_check.hide()
         self.chapter_label = QLabel()
         self.chapter_label.setWordWrap(True)
         self.sentence_label = QLabel()
@@ -204,7 +219,8 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         layout.addLayout(input_row)
         layout.addWidget(self.preview)
         layout.addWidget(self.choice_panel)
-        layout.addWidget(self.doc_title_label)
+        layout.addLayout(title_row)
+        layout.addWidget(self.translate_check)
         layout.addWidget(self.chapter_label)
         layout.addWidget(self.sentence_label)
         layout.addWidget(self.progress_bar)
@@ -233,6 +249,9 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self.read_button.clicked.connect(self._on_read_clicked)
         self.url_edit.returnPressed.connect(self._on_read_clicked)
         self.open_file_button.clicked.connect(self._on_open_file_clicked)
+        self.paste_button.clicked.connect(self._on_paste_clicked)
+        bridge.activity_sig.connect(self._on_activity)
+        self.translate_check.clicked.connect(self._on_translate_clicked)
         self.relocate_button.clicked.connect(self._on_relocate_clicked)
         self.history_action.triggered.connect(self._show_history)
         self.settings_action.triggered.connect(self.settings_requested.emit)
@@ -425,9 +444,24 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
             self._clear_choice()  # los candidatos eran de otro documento o capítulo
         self.doc_title_label.setText(doc.title)
         self.chapter_label.setText(chapter.title)
+        self.translated_label.setVisible(chapter.translated)
+        self.translate_check.setVisible(self._translation is not None)
+        blocked = self.translate_check.blockSignals(True)
+        self.translate_check.setChecked(chapter.translated)
+        self.translate_check.blockSignals(blocked)
         # Cada vez que llega el documento: la lista puede traer capítulos nuevos.
         self.chapter_picker.set_chapters(doc.doc_id, doc.chapters, chapter.ref, chapter.title)
         self.preview.hide()
+
+    @Slot(bool)
+    def _on_translate_clicked(self, on: bool) -> None:
+        if self._session_doc is not None:
+            self._run(self._ctl.set_translate(self._session_doc, on))
+
+    @Slot(str)
+    def _on_activity(self, text: str) -> None:
+        self.activity_label.setText(text)
+        self.activity_label.setVisible(bool(text))
 
     @Slot(int)
     def _on_chapter_picked(self, index: int) -> None:

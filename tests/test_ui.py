@@ -134,6 +134,16 @@ class FakeController:
         if self.play_error is not None:
             raise self.play_error
 
+    async def open_text(self, text):
+        self._record("open_text", text)
+        result = self.open_result.pop(0) if isinstance(self.open_result, list) else self.open_result
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    async def set_translate(self, doc_id, on):
+        self._record("set_translate", doc_id, on)
+
     async def locate_page(self, doc_id, page):
         self._record("locate_page", doc_id, page)
         return self.page_position
@@ -226,11 +236,11 @@ def ctl():
 @pytest.fixture
 def make_window(qtbot, worker, conn, ctl, tmp_path):
     def build(*, show: bool = False, models: PiperModelManager | None = None,
-              settings: SettingsRepo | None = None) -> MainWindow:
+              settings: SettingsRepo | None = None, translation=None) -> MainWindow:
         bridge = QtEventBridge()
         window = MainWindow(
             worker, bridge, ctl, settings or SpySettings(conn),
-            models or SpyModels(tmp_path / "voces"),
+            models or SpyModels(tmp_path / "voces"), translation=translation,
         )
         window.test_bridge = bridge
         qtbot.addWidget(window)
