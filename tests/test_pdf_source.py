@@ -303,3 +303,41 @@ async def test_light_novel_extra_sections_are_chapters(tmp_path):
     pages = [[(t, 18), (prose(f"Texto{i}"), BODY)] for i, t in enumerate(titles)]
     doc, _ = await PdfSource().open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
     assert [c.title for c in doc.chapters] == [t.replace("\n", " ") for t in titles]
+
+
+
+
+async def test_paragraph_cut_by_a_page_break_is_joined(tmp_path):
+    pages = [
+        [(prose("Uno"), BODY), ("Ella abrió la puerta y, sin mirar atrás, pre-", BODY)],
+        [("guntó si había alguien en casa.", BODY), ("Esperó un momento y", BODY)],
+        [],  # ilustración a página completa en medio de la frase
+        [("luego se fue.", BODY), ("Fin del día.", BODY)],
+        [("no era el fin.", BODY), ("Al final se lo dijo a", BODY)],
+        [("Tino en voz baja.", BODY), ("Cansado, hice lo de siempre", BODY), ("rendirme.", BODY)],
+    ]
+    _, chapter = await PdfSource().open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
+    assert [(p.text, p.page) for p in chapter.paragraphs] == [
+        (prose("Uno"), 1),
+        ("Ella abrió la puerta y, sin mirar atrás, preguntó si había alguien en casa.", 1),
+        ("Esperó un momento y luego se fue.", 2),
+        ("Fin del día.", 4),
+        ("no era el fin.", 5),  # la página anterior acababa la frase
+        ("Al final se lo dijo a Tino en voz baja.", 5),
+        ("Cansado, hice lo de siempre rendirme.", 6),
+    ]
+    assert [s.text for s in chapter.sentences][1:3] == [
+        "Ella abrió la puerta y, sin mirar atrás, preguntó si había alguien en casa.",
+        "Esperó un momento y luego se fue.",
+    ]
+
+
+async def test_heading_at_the_bottom_of_a_page_is_not_joined(tmp_path):
+    pages = [
+        [(prose("Uno"), BODY), ("Capítulo Dos: El viaje", 18)],
+        [("Tino salió de casa temprano.", BODY)],
+    ]
+    _, chapter = await PdfSource().open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
+    assert [p.text for p in chapter.paragraphs][1:] == [
+        "Capítulo Dos: El viaje", "Tino salió de casa temprano.",
+    ]

@@ -26,6 +26,7 @@ _LOCATOR = re.compile(r"^pages:(\d+)-(\d+)$")
 _ONLY_NUMBER = re.compile(r"^\d+$")
 _DIGITS = re.compile(r"\d")
 _HYPHEN_END = re.compile(r"[^\W\d_]-$")
+_SENTENCE_END = re.compile(r"[.!?…][»”’\"')\]]*$")
 _HEADING_SIZE_RATIO = 1.2
 _MARGIN_RATIO = 0.08
 _REPEAT_RATIO = 0.30
@@ -229,14 +230,48 @@ def _detect_headings(pages: list[_Page]) -> list[tuple[str, int]]:
     return found
 
 
+def _join_text(text: str, more: str) -> str:
+    if _HYPHEN_END.search(text) and more[:1].islower():
+        return text[:-1] + more
+    return f"{text} {more}"
+
+
 def _join_lines(lines: list[_Line]) -> str:
     text = lines[0].text
     for line in lines[1:]:
-        if _HYPHEN_END.search(text) and line.text[:1].islower():
-            text = text[:-1] + line.text
-        else:
-            text = f"{text} {line.text}"
+        text = _join_text(text, line.text)
     return text
+
+
+def _continues(previous: list[_Line], block: list[_Line], new_page: bool) -> bool:
+    """¿El bloque sigue el párrafo anterior, cortado a mitad de frase?
+
+    Si el párrafo no acaba la frase y el bloque empieza en minúscula, sí. Tras un salto
+    de página también si el párrafo acaba en minúscula o coma («…a» / «Tino…») con la
+    misma letra: un título suelto al pie de la página tiene otro tamaño.
+    """
+    last, first = previous[-1], block[0]
+    if _SENTENCE_END.search(last.text):
+        return False
+    if first.text[:1].islower():
+        return True
+    return new_page and first.size == last.size and last.text.rstrip(",")[-1:].islower()
+
+
+def _chapter_paragraphs(pages: list[_Page]) -> list[tuple[str, int]]:
+    """(texto, página) de cada párrafo, uniendo los que corta un salto de página."""
+    paragraphs: list[tuple[str, int]] = []
+    previous: list[_Line] = []
+    for page in pages:
+        for i, block in enumerate(page.blocks):
+            text = _join_lines(block)
+            if previous and _continues(previous, block, new_page=i == 0):
+                joined, number = paragraphs[-1]
+                paragraphs[-1] = (_join_text(joined, text), number)
+            else:
+                paragraphs.append((text, page.number))
+            previous = block
+    return paragraphs
 
 
 def _build_index(extracted: _Extracted) -> list[ChapterRef]:
@@ -311,11 +346,7 @@ class PdfSource(ContentSource):
             raise DamagedDocument("No se encontró ese capítulo en el PDF.", recoverable=False)
         entry = self._index[index]
         first, last = (int(g) for g in _LOCATOR.match(entry.locator).groups())
-        paragraphs = [
-            (_join_lines(block), page.number)
-            for page in self._pages[first - 1 : last]
-            for block in page.blocks
-        ]
+        paragraphs = _chapter_paragraphs(self._pages[first - 1 : last])
         text, paras, sentences = build_chapter_text(paragraphs)
         has_next = index + 1 < len(self._index)
         return Chapter(
