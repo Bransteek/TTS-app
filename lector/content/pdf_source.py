@@ -15,8 +15,12 @@ from lector.content.segmenter import build_chapter_text
 from lector.errors import DamagedDocument, DocumentTooLarge, ScannedPdf
 from lector.models import Chapter, ChapterRef, Document, SourceKind
 
+# Las traducciones de novelas ligeras dejan a menudo en inglés las secciones extra.
 _HEADING = re.compile(
-    r"^(cap[ií]tulo|prólogo|prologo|epílogo|epilogo|interludio|parte|volumen)\b", re.I
+    r"^(cap[ií]tulo|pr[oó]logo|ep[ií]logo|interludio|parte|volumen"
+    r"|historia\s+(paralela|corta|extra|especial|adicional)|palabras\s+(del\s+autor|finales)"
+    r"|(side|short|bonus|extra)\s+story|chapter|prologue|epilogue|interlude|afterword)\b",
+    re.I,
 )
 _LOCATOR = re.compile(r"^pages:(\d+)-(\d+)$")
 _ONLY_NUMBER = re.compile(r"^\d+$")

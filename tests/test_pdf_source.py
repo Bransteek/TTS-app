@@ -295,3 +295,11 @@ async def test_heading_over_two_lines_keeps_the_whole_title(tmp_path):
         "Capítulo Uno: Las Responsabilidades de un Nivel Ocho", "Capítulo Dos: Corto",
     ]
 
+
+async def test_light_novel_extra_sections_are_chapters(tmp_path):
+    titles = ["Epílogo: Fin", "Interludio: Pausa", "Historia Paralela: Los Primeros Pasos",
+              "Short Story: Ánimo", "Side Story: Otra", "Bonus Story:\nLa Colección",
+              "Palabras del autor", "Afterword"]
+    pages = [[(t, 18), (prose(f"Texto{i}"), BODY)] for i, t in enumerate(titles)]
+    doc, _ = await PdfSource().open(str(_novel_pdf(tmp_path / "n.pdf", pages)))
+    assert [c.title for c in doc.chapters] == [t.replace("\n", " ") for t in titles]
