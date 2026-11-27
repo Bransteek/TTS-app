@@ -4,19 +4,22 @@ from __future__ import annotations
 import asyncio
 
 from lector.content.segmenter import build_chapter_text
+from lector.errors import PageUnreachable
 from lector.models import Chapter, ChapterRef, Document, Position, SourceKind
 from lector.services.progress_writer import make_record
+from lector.services.reading_controller import SessionState
 from tests.controller_rig import (
-    STORY_ID, WAIT_S, fake_opener, start_translated, story_ref, story_rig, until,
+    STORY_ID, WAIT_S, fake_opener, settle, start_translated, story_chapter, story_document,
+    story_ref, story_rig, until,
 )
 from tests.fakes import FakeSource, FakeTranslationModels, FakeTranslator
 
 
-def translating_rig(controller_rig, translator=None, **kwargs):
+def translating_rig(controller_rig, translator=None, models=None, **kwargs):
     return story_rig(
         controller_rig,
         translator=translator or FakeTranslator(),
-        translation_models=FakeTranslationModels(installed=True),
+        translation_models=models or FakeTranslationModels(installed=True),
         **kwargs,
     )
 
@@ -293,3 +296,222 @@ async def test_locate_page_falls_back_to_original_when_translation_fails(control
     translator.failures.append(RuntimeError("roto"))  # en lectura, capítulo aún no traducido
     pos = await asyncio.wait_for(rig.ctl.locate_page(PDF_ID, 4), WAIT_S)
     assert (pos.chapter_locator, pos.sentence_index) == (PDF_LOCATOR_2, 2)
+
+
+# --- detección de idioma, descarga del modelo y actividad --------------------------
+
+ENGLISH = [f"She said that it was not the time for them to be there {k}." for k in range(10)]
+
+
+def _story(*texts: list[str]) -> dict[str, Chapter]:
+    last = len(texts)
+    chapters = [story_chapter(i, texts=t, last=last) for i, t in enumerate(texts, start=1)]
+    return {c.ref.locator: c for c in chapters}
+
+
+def _content_rig(controller_rig, content: dict[str, Chapter], **kwargs):
+    source = FakeSource(content)
+    rig = controller_rig(opener=fake_opener(source, story_document(content)), **kwargs)
+    rig.source = source
+    return rig
+
+
+def _english_rig(controller_rig, translator=None, models=None, chapters: int = 3):
+    return _content_rig(
+        controller_rig, _story(*[ENGLISH] * chapters),
+        translator=translator or FakeTranslator(),
+        translation_models=models or FakeTranslationModels(installed=True),
+    )
+
+
+async def test_detects_english_from_history_without_preview(controller_rig):
+    first = _english_rig(controller_rig)
+    await asyncio.wait_for(first.ctl.open(story_ref(1).locator), WAIT_S)
+    await first.stop()
+    await first.close()
+
+    rig = _english_rig(controller_rig)
+    assert rig.repos.documents.get_translate(STORY_ID) is None
+    await rig.play(STORY_ID)
+    await rig.hear(3)
+
+    assert rig.repos.documents.get_translate(STORY_ID) is True
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+    assert rig.events.heard_at[0] == ("CAP 1", 0)
+    assert (await rig.saved()).translated is True
+
+
+async def test_detects_spanish_saves_no(controller_rig):
+    translator = FakeTranslator()
+    rig = translating_rig(controller_rig, translator)
+    await rig.start(story_ref(1).locator)
+    await rig.hear(2)
+
+    assert rig.repos.documents.get_translate(STORY_ID) is False
+    assert translator.calls == []
+    assert rig.events.sentences[0][1] == "Frase 0 del capítulo 1."
+
+
+async def test_separator_only_first_chapter_decides_on_next(controller_rig):
+    rig = _content_rig(controller_rig, _story(["***", "* * *"], ENGLISH),
+                       translator=FakeTranslator(),
+                       translation_models=FakeTranslationModels(installed=True))
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    rig.source.gate = asyncio.Event()  # el capítulo 2 aún no llega
+    await rig.play(STORY_ID)
+    await until(lambda: story_ref(2).locator in rig.source.loads)
+
+    assert rig.repos.documents.get_translate(STORY_ID) is None
+
+    rig.source.gate.set()
+    await rig.hear(3)
+
+    assert rig.repos.documents.get_translate(STORY_ID) is True
+    assert rig.events.heard_at[0] == ("CAP 2", 0)
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+
+
+async def test_empty_first_chapter_does_not_decide(controller_rig):
+    translator = FakeTranslator()
+    rig = _content_rig(controller_rig, _story([""], ["Uno.", "Dos."]),
+                       translator=translator,
+                       translation_models=FakeTranslationModels(installed=True))
+    await rig.start(story_ref(1).locator)
+    await rig.hear(2)
+
+    assert rig.events.heard_at == [("Cap 2", 0), ("Cap 2", 1)]
+    assert rig.repos.documents.get_translate(STORY_ID) is None
+    assert translator.calls == []
+
+
+async def test_auto_downloads_model_then_reads(controller_rig):
+    gate = asyncio.Event()
+    models = FakeTranslationModels(installed=False, gate=gate)
+    rig = translating_rig(controller_rig, models=models)
+    await start_translated(rig, story_ref(1).locator)
+    await until(lambda: models.downloads == 1)
+    await settle()
+
+    assert rig.ctl.state is SessionState.LOADING
+    assert "Descargando el traductor… 50 %" in rig.events.activities
+    assert rig.events.sentences == []
+
+    gate.set()
+    await rig.hear(2)
+
+    assert models.downloads == 1
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+    assert rig.events.activities[-1] == ""
+
+
+async def test_download_offline_waits_then_resumes(controller_rig):
+    models = FakeTranslationModels(installed=False,
+                                   failures=[PageUnreachable(), PageUnreachable()])
+    rig = translating_rig(controller_rig, models=models)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(2)
+
+    assert SessionState.WAITING_NETWORK in rig.events.states
+    assert models.downloads == 3
+    assert rig.events.sentences
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+
+
+class _CutAt99Models(FakeTranslationModels):
+    """La primera descarga llega al 99 % y se corta."""
+
+    async def download(self, progress=None) -> None:
+        if self.downloads == 0:
+            self.downloads += 1
+            if progress:
+                progress(0.99)
+            raise PageUnreachable()
+        await super().download(progress)
+
+
+async def test_download_cut_at_99_retries_and_reads(controller_rig):
+    models = _CutAt99Models(installed=False)
+    rig = translating_rig(controller_rig, models=models)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(2)
+
+    assert models.downloads == 2
+    assert "Descargando el traductor… 99 %" in rig.events.activities
+    assert SessionState.WAITING_NETWORK in rig.events.states
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+
+
+async def test_stop_during_download_cancels(controller_rig):
+    gate = asyncio.Event()
+    models = FakeTranslationModels(installed=False, gate=gate)
+    rig = translating_rig(controller_rig, models=models)
+    await start_translated(rig, story_ref(1).locator)
+    await until(lambda: models.downloads == 1)
+
+    await rig.stop()
+    await settle()
+
+    assert rig.ctl.state is SessionState.STOPPED
+    assert rig.producers() == 0
+    assert rig.events.sentences == []
+    assert rig.events.activities[-1] == ""
+
+
+async def test_translating_activity_on_first_chapter(controller_rig):
+    gate = asyncio.Event()
+    translator = FakeTranslator(gate=gate)
+    rig = translating_rig(controller_rig, translator)
+    await start_translated(rig, story_ref(1).locator)
+    await until(lambda: translator.active == 1)
+    await settle()
+
+    assert rig.ctl.state is SessionState.LOADING
+    assert rig.events.activities[-1] == "Traduciendo…"
+
+    gate.set()
+    await until(lambda: rig.ctl.state is SessionState.READING)
+    await until(lambda: rig.events.activities[-1] == "")
+
+
+async def test_leer_returns_immediately(controller_rig):
+    gate = asyncio.Event()
+    models = FakeTranslationModels(installed=False, gate=gate)
+    rig = translating_rig(controller_rig, models=models)
+    doc, _, _ = await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    rig.repos.documents.set_translate(doc.doc_id, True)
+
+    await rig.play(doc.doc_id)  # falla por tiempo si espera a la descarga
+
+    await until(lambda: models.downloads == 1)
+    assert not gate.is_set()
+    assert rig.ctl.state is SessionState.LOADING
+
+
+def _english_pdf_rig(controller_rig, translator):
+    text, paras, sents = build_chapter_text([
+        ("She said that it was not the time. They had been there for them.", 1),
+        ("He was in the house with his dog. It was very late at night.", 2),
+    ])
+    ref = ChapterRef(0, "Libro", PDF_LOCATOR)
+    chapter = Chapter(ref, "Libro", text, paras, sents, None, None)
+    doc = Document(PDF_ID, SourceKind.PDF, "/no/existe/libro.pdf", "Libro", None, None,
+                   None, [ref])
+    return controller_rig(opener=fake_opener(FakeSource({PDF_LOCATOR: chapter}), doc),
+                          translator=translator,
+                          translation_models=FakeTranslationModels(installed=True))
+
+
+async def test_detected_start_page_maps_to_translated_sentence(controller_rig):
+    rig = _english_pdf_rig(controller_rig, FakeTranslator(fn=lambda p: p.upper() + " EXTRA."))
+    await asyncio.wait_for(rig.ctl.open(PDF_LOCATOR), WAIT_S)
+    pos = await asyncio.wait_for(rig.ctl.locate_page(PDF_ID, 2), WAIT_S)
+    assert pos.sentence_index == 2  # contada en el original (marca sin decidir)
+
+    await rig.play(PDF_ID, pos)
+    await rig.hear(1)
+
+    assert rig.repos.documents.get_translate(PDF_ID) is True
+    assert rig.events.sentences[0][1] == "HE WAS IN THE HOUSE WITH HIS DOG."
+    assert rig.events.sentences[0][2] == 3
+    record = await rig.saved(PDF_ID)
+    assert record.translated is True

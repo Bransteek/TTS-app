@@ -49,6 +49,7 @@ from lector.services.navigator import ChapterNavigator, Localize, TextWrites
 from lector.services.progress_writer import ProgressWriter, make_record
 from lector.translate.engine import Translator
 from lector.translate.localize import localize
+from lector.translate.text import detect_language
 from lector.tts.base import AudioClip, clamp_speed
 from lector.tts.engine_manager import EngineManager, EngineState
 
@@ -67,6 +68,9 @@ CHAPTER_FINISHED = "Terminó el capítulo."
 FIRST_CHAPTER = "Este ya es el primer capítulo."
 UNKNOWN_DOCUMENT = "No se encontró ese documento en el historial."
 SPEED_ADJUSTED = "La velocidad se ajustó a {speed:g}, el valor permitido más cercano."
+# Actividad visible mientras no suena nada nuevo ("" = sin actividad).
+TRANSLATING = "Traduciendo…"
+TRANSLATOR_DOWNLOADING = "Descargando el traductor… {percent} %"
 
 # Estados del gestor en los que el audio sale de Piper (límites de fragmento de Piper).
 _PIPER_STATES = frozenset({EngineState.PIPER_ACTIVE, EngineState.EDGE_RECOVERY_TEST})
@@ -102,6 +106,8 @@ class ControllerEvents(Protocol):
     def on_notice(self, level: str, message: str) -> None: ...  # "info" | "warn" | "error"
 
     def on_needs_choice(self, candidates: list[ChapterRef]) -> None: ...
+
+    def on_activity(self, text: str) -> None: ...  # "" = sin actividad
 
 
 def resume_sentence(position: Position) -> int:
@@ -215,9 +221,11 @@ class _Launch:
     sentence: int
     show: bool  # posición elegida: se muestra el capítulo en cuanto carga
     mark_on_load: bool  # la marca se calcula al cargar el capítulo
-    # Modo (traducido o no) del progreso desde el que se continúa; si no coincide con el
-    # de la sesión cuando el capítulo está listo, se empieza el capítulo desde el principio.
+    # Modo (traducido o no) en que se contó `sentence`; si no coincide con el de la sesión
+    # cuando el capítulo está listo, se empieza el capítulo desde el principio (o desde
+    # `page`). None: el del capítulo de destino o, si es una referencia, el de la sesión.
     saved_translated: bool | None = None
+    page: int | None = None  # página de la posición pedida (PDF), para rehacer `sentence`
 
 
 @dataclass
@@ -341,6 +349,10 @@ class ReadingController:
         self._output_retry: asyncio.Task | None = None
         self._watchdog: asyncio.Task | None = None  # vigila que la salida no se atasque
         self._relaunch = False  # en pausa sin productor: «Reanudar» lo vuelve a lanzar
+        # Actividad visible: traducciones en primer plano y descarga del traductor.
+        self._translating = 0
+        self._download_percent: int | None = None
+        self._activity = ""
 
         self._progress = ProgressWriter(
             save=lambda record: self._repos.progress.save(record),
@@ -420,7 +432,7 @@ class ReadingController:
             self._mark = None
             if start is not None:
                 target = self._target_for(session, start.chapter_locator, start.chapter_index)
-                self._launch(_Launch(target, start.sentence_index, True, True))
+                self._launch(_Launch(target, start.sentence_index, True, True, page=start.page))
             elif progress is not None:
                 pos = progress.position
                 target = self._target_for(session, pos.chapter_locator, pos.chapter_index)
@@ -867,6 +879,21 @@ class ReadingController:
         self._nav_waits = self._nav_waits + 1 if waiting else max(0, self._nav_waits - 1)
         self._refresh()
 
+    def _on_nav_translating(self, translating: bool) -> None:
+        self._translating = self._translating + 1 if translating else max(0, self._translating - 1)
+        self._update_activity()
+
+    def _update_activity(self) -> None:
+        if self._download_percent is not None:
+            text = TRANSLATOR_DOWNLOADING.format(percent=self._download_percent)
+        elif self._translating:
+            text = TRANSLATING
+        else:
+            text = ""
+        if text != self._activity:
+            self._activity = text
+            self._emit("on_activity", text)
+
     # --- Productor ----------------------------------------------------------------------
 
     def _launch(self, launch: _Launch) -> None:
@@ -889,17 +916,32 @@ class ReadingController:
 
     async def _produce(self, launch: _Launch) -> None:
         try:
-            target, nav = launch.target, self._session.nav
+            target = launch.target
+            if launch.saved_translated is None:
+                # La frase de arranque se contó en el modo del capítulo de destino (o en el
+                # de la sesión, que sin decidir es el original). Si _decide cambia el modo,
+                # un nuevo lanzamiento de este mismo arranque lo sabe también.
+                counted = (target.translated if isinstance(target, Chapter)
+                           else bool(self._session.translate))
+                fixed = replace(launch, saved_translated=counted)
+                if self._last_launch is launch:
+                    self._last_launch = fixed
+                launch = fixed
+            if self._session.translate:
+                await self._ensure_translator()
+            nav = self._session.nav
             if isinstance(target, Chapter):
                 chapter = await nav.adopt(target)
             else:
                 chapter = await nav.get(target)
+            chapter = await self._decide(chapter)
             nav = self._session.nav  # pudo rehacerse al decidir el modo de lectura
-            saved = launch.saved_translated
-            if saved is not None and saved != bool(self._session.translate):
-                # Progreso guardado en el otro modo: sus frases no casan, se empieza el capítulo.
-                log.info("El progreso se guardó en otro modo de lectura; el capítulo empieza de nuevo")
-                launch = replace(launch, sentence=0, mark_on_load=True, saved_translated=None)
+            if launch.saved_translated != bool(self._session.translate):
+                # Frase contada en el otro modo: no casa, se empieza el capítulo (o la página).
+                log.info("La posición se contó en otro modo de lectura; el capítulo empieza "
+                         "de nuevo")
+                launch = replace(launch, sentence=self._page_start(chapter, launch.page),
+                                 mark_on_load=True)
             index = launch.sentence
             self._chapter_ready(chapter, launch)
             while True:
@@ -921,6 +963,8 @@ class ReadingController:
                 if nxt is None:
                     self._finish(_End(SessionState.COMPLETED, ("info", NO_MORE_CHAPTERS)))
                     return
+                nxt = await self._decide(nxt)
+                nav = self._session.nav
                 log.info("Capítulo siguiente: %s", nxt.ref.locator)
                 self._chapter_index(nxt, hint=self._chapter_index(chapter) + 1)
                 nav.mark_visited(nxt.ref)
@@ -940,6 +984,87 @@ class ReadingController:
                 self._finish(_End(SessionState.PAUSED, ("warn", exc.user_message), hold=True))
                 return
             await self._fail(exc)
+
+    @staticmethod
+    def _page_start(chapter: Chapter, page: int | None) -> int:
+        """Primera frase de `chapter` en la página `page` o después (0 sin página)."""
+        if page is None:
+            return 0
+        return next((s.index for s in chapter.sentences
+                     if s.page is not None and s.page >= page), 0)
+
+    async def _decide(self, chapter: Chapter) -> Chapter:
+        """Obra sin decidir: detecta el idioma de `chapter` y guarda la marca.
+
+        Inglés: la sesión pasa a traducir y devuelve `chapter` traducido. Español: se
+        queda en el original. Sin idioma claro (un separador, un capítulo vacío) no
+        decide: lo intentará con el capítulo siguiente.
+        """
+        session = self._session
+        if session.translate is not None or self._deps.translator is None:
+            return chapter
+        language = detect_language(chapter.text)
+        if language is None:
+            return chapter
+        translate = language == "en"
+        log.info("Idioma detectado en %s: %s", chapter.ref.locator, language)
+        try:
+            await asyncio.to_thread(self._repos.documents.set_translate,
+                                    session.doc.doc_id, translate)
+        except Exception:
+            log.warning("No se pudo guardar la marca de traducción", exc_info=True)
+        if not translate:
+            session.translate = False
+            return chapter
+        await self._rebuild_navigator(True)
+        was_loading = self._loading
+        self._loading = True
+        self._refresh()
+        try:
+            await self._ensure_translator()
+            return await self._session.nav.adopt(chapter)
+        finally:
+            self._loading = was_loading
+            self._refresh()
+
+    async def _rebuild_navigator(self, translate: bool) -> None:
+        """Cambia el modo de lectura de la sesión con un navegador nuevo (otra caché)."""
+        session = self._session
+        await session.nav.close()
+        nav = self._make_navigator(session.source, session.doc, translate)
+        self._wire(nav)
+        session.nav = nav
+        session.translate = translate
+
+    def _wire(self, nav: ChapterNavigator) -> None:
+        nav.on_waiting = self._on_nav_waiting
+        nav.on_translating = self._on_nav_translating
+
+    async def _ensure_translator(self) -> None:
+        """Descarga el modelo de traducción si falta, esperando la red si hace falta.
+
+        Un error no recuperable sale hacia quien llama (el productor).
+        """
+        models = self._deps.translation_models
+        if models is None or models.is_installed():
+            return
+        self._loading = True
+        self._refresh()
+
+        def report(fraction: float) -> None:
+            percent = int(max(0.0, min(fraction, 1.0)) * 100)
+            if percent != self._download_percent:
+                self._download_percent = percent
+                self._update_activity()
+
+        log.info("Falta el modelo de traducción: se descarga")
+        report(0.0)
+        try:
+            await self._session.nav.run_waiting(lambda: models.download(report))
+        finally:
+            self._download_percent = None
+            self._update_activity()
+        log.info("Modelo de traducción descargado")
 
     def _chapter_ready(self, chapter: Chapter, launch: _Launch) -> None:
         nav = self._session.nav
@@ -1352,7 +1477,7 @@ class ReadingController:
         if self._session is not None:
             await self._session.nav.close()
         nav = self._make_navigator(source, doc, bool(translate))
-        nav.on_waiting = self._on_nav_waiting
+        self._wire(nav)
         self._nav_waits = 0
         self._chapter_indexes.clear()
         self._preview = None

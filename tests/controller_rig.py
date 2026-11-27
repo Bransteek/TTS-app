@@ -114,6 +114,7 @@ class EventLog:
         self.sentences: list[tuple[str, str, int, int]] = []
         self.notices: list[tuple[str, str]] = []
         self.choices: list = []
+        self.activities: list[str] = []
 
     def on_session_state(self, state) -> None:
         self.states.append(state)
@@ -132,6 +133,9 @@ class EventLog:
 
     def on_needs_choice(self, candidates) -> None:
         self.choices.append(candidates)
+
+    def on_activity(self, text) -> None:
+        self.activities.append(text)
 
     @property
     def heard(self) -> list[int]:

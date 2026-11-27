@@ -138,6 +138,7 @@ class QtEventBridge(QObject):
     sentence_sig = Signal(str, str, int, int)
     notice_sig = Signal(str, str)
     needs_choice_sig = Signal(object)
+    activity_sig = Signal(str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -165,6 +166,9 @@ class QtEventBridge(QObject):
 
     def on_needs_choice(self, candidates: Any) -> None:
         self.needs_choice_sig.emit(candidates)
+
+    def on_activity(self, text: str) -> None:
+        self.activity_sig.emit(text)
 
 
 class _UiDispatcher(QObject):
