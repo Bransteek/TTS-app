@@ -48,6 +48,8 @@ class Chapter:
     prev_ref: ChapterRef | None
     # Solo tiene elementos cuando el «siguiente» es ambiguo.
     next_candidates: list[ChapterRef] = field(default_factory=list)
+    # True si el texto es una traducción local del original.
+    translated: bool = field(default=False, compare=False)
 
 
 @dataclass
