@@ -817,3 +817,42 @@ async def test_toggle_saves_mode_in_progress(controller_rig):
 
     await rig.written(lambda r: r.translated is False and r.position.sentence_index == -1
                       and r.position.chapter_locator == story_ref(1).locator)
+
+
+async def test_toggle_after_next_chapter_failure_continues_with_next(controller_rig):
+    fn, _ = _breakable(chapter=2)
+    rig = translating_rig(controller_rig, FakeTranslator(fn=fn))
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(10)
+    await until(lambda: rig.ctl.state is SessionState.PAUSED and rig.events.notices)
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, False), WAIT_S)
+    await settle()
+    assert rig.ctl.state is SessionState.PAUSED
+    record = await rig.saved()
+    assert record.position.chapter_locator == story_ref(1).locator
+    assert record.position.sentence_index == 9  # el capítulo 1 sigue terminado
+
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at[10:] == [("Cap 2", 0)]
+    assert rig.events.sentences[-1][1] == "Frase 0 del capítulo 2."
+    await rig.written(lambda r: r.position.chapter_locator == story_ref(2).locator
+                      and r.translated is False)
+
+
+async def test_toggle_save_before_load_keeps_old_mode(controller_rig):
+    translator = FakeTranslator()
+    rig = translating_rig(controller_rig, translator)
+    await start_translated(rig, story_ref(1).locator, flag=False)
+    await rig.hear(4)
+    translator.gate = asyncio.Event()  # el capítulo en el modo nuevo aún no está listo
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, True), WAIT_S)
+    await until(lambda: translator.active == 1)
+    record = await rig.saved()
+    assert (record.translated, record.position.sentence_index) == (False, 3)
+
+    translator.gate.set()
+    await rig.written(lambda r: r.translated is True and r.position.sentence_index == -1)

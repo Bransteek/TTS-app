@@ -686,7 +686,7 @@ class ReadingController:
             if not self._active:
                 await self._rebuild_navigator(on)
                 return
-            current = self._current_ref()
+            launch = self._toggle_launch()
             self._epoch += 1
             await self._cancel_producer()  # antes de clear(): ningún enqueue se cuela después
             self._player.clear()
@@ -694,16 +694,26 @@ class ReadingController:
             await self._rebuild_navigator(on)  # cancela la precarga del modo anterior
             log.info("La obra %s pasa a leerse %s", doc_id, "traducida" if on else "en original")
             self._shown_locator = None
-            self._launch(_Launch(current, 0, True, True))
+            self._launch(launch)
 
-    def _current_ref(self) -> ChapterRef:
-        """Capítulo que suena o, si no suena nada, el que se está preparando.
+    def _toggle_launch(self) -> _Launch:
+        """Arranque tras cambiar el modo: el capítulo que suena (o, si no suena nada, el que
+        se está preparando) desde la frase 0, recargado en el modo nuevo.
 
-        Solo con lectura en marcha: entonces `_next_unqueued` siempre está puesto.
+        Solo con lectura en marcha: entonces `_next_unqueued` siempre está puesto, y puede
+        apuntar más allá del final de un capítulo ya encolado entero (p. ej. en la pausa
+        tras fallar la traducción del siguiente). Ese capítulo ya sonó: no se repite, se
+        relanza como _relaunch_held para buscar el siguiente con el navegador nuevo.
         """
         playing = self._playing()
-        target = playing[0] if playing is not None else self._next_unqueued[0]
-        return target.ref if isinstance(target, Chapter) else target
+        if playing is not None:
+            return _Launch(playing[0].ref, 0, True, True)
+        target, index = self._next_unqueued
+        if isinstance(target, Chapter):
+            if 0 < len(target.sentences) <= index:
+                return _Launch(target, index, False, False)
+            target = target.ref
+        return _Launch(target, 0, True, True)
 
     async def set_chunk_limits(
         self, edge_max_chars: int, edge_max_sentences: int, piper_max_chars: int
