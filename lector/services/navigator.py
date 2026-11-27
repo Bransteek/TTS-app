@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict, deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import TypeVar
 
 from lector.content.base import ContentSource
 from lector.errors import (
-    AmbiguousNextChapter, ChapterLoopDetected, LectorError, PageIncomplete,
+    AmbiguousNextChapter, ChapterLoopDetected, LectorError, PageIncomplete, TranslationFailed,
 )
 from lector.models import Chapter, ChapterRef, Document, SourceKind
 from lector.persistence.repositories import ChapterRepo
@@ -17,6 +18,9 @@ from lector.persistence.repositories import ChapterRepo
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# Pasa un capítulo original al idioma de lectura (la traducción local).
+Localize = Callable[[Chapter], Awaitable[Chapter]]
 
 _FIRST_WAIT_S = 1.0
 TEXT_WRITE_DRAIN_S = 5.0  # tope de espera de las escrituras con texto al dejar de guardarlo
@@ -65,6 +69,8 @@ class ChapterNavigator:
         prefetch_ahead: int = 2,
         wait_max_s: float = 60,
         sleep=asyncio.sleep,
+        *,
+        localize: Localize | None = None,
     ):
         if wait_max_s <= 0:
             raise ValueError("wait_max_s debe ser mayor que 0")
@@ -78,6 +84,7 @@ class ChapterNavigator:
         self._prefetch_ahead = prefetch_ahead
         self._wait_max_s = wait_max_s
         self._sleep = sleep
+        self._localize = localize
         self._cache: OrderedDict[str, Chapter] = OrderedDict()
         self._cache_size = prefetch_ahead + 2
         # locator pedido -> locator final, cuando una redirección los distingue.
@@ -88,6 +95,12 @@ class ChapterNavigator:
         self.prefetch_errors: deque[LectorError] = deque(maxlen=10)
         self.visited: set[str] = set()
         self.on_waiting: Callable[[bool], None] = lambda waiting: None
+        # Avisa del principio y el final de cada traducción en primer plano.
+        self.on_translating: Callable[[bool], None] = lambda translating: None
+
+    @property
+    def translates(self) -> bool:
+        return self._localize is not None
 
     # --- API pública ---
 
@@ -120,6 +133,34 @@ class ChapterNavigator:
         # Retroceder rompe el recorrido hacia adelante: no es un ciclo.
         self.reset_visited(previous.ref)
         return previous
+
+    async def adopt(self, chapter: Chapter) -> Chapter:
+        """Entrega en el modo del navegador un capítulo que llega de fuera de él."""
+        if not self.translates:
+            if not chapter.translated:
+                return chapter
+            return await self.get(chapter.ref)  # el original
+        locator = chapter.ref.locator
+        async with self._locked(locator):
+            if chapter.translated:
+                self._remember(chapter, locator)
+                return chapter
+            cached = self._cached(locator)
+            if cached is not None:
+                return cached
+            return await self._admit(chapter, locator, foreground=True)
+
+    def ready(self, chapter: Chapter) -> bool:
+        """Si el capítulo ya está en el modo del navegador (traducido o no)."""
+        return chapter.translated == self.translates
+
+    async def run_waiting(self, attempt: Callable[[], Awaitable[T]]) -> T:
+        """Reintenta en primer plano (avisando de la espera) un trabajo ajeno a los capítulos."""
+        wait = _Wait()
+        try:
+            return await self._with_wait(attempt, wait)
+        finally:
+            self._end_wait(wait)
 
     def mark_visited(self, ref: ChapterRef) -> None:
         self.visited.add(ref.locator)
@@ -164,7 +205,7 @@ class ChapterNavigator:
         return any(self._canon(v) == target for v in self.visited)
 
     async def _get(self, ref: ChapterRef, wait: _Wait) -> Chapter:
-        return await self._with_wait(lambda: self._load_once(ref), wait)
+        return await self._with_wait(lambda: self._load_once(ref, True), wait)
 
     async def _resolve_next(self, chapter: Chapter, wait: _Wait) -> ChapterRef | None:
         if chapter.next_candidates:
@@ -176,6 +217,8 @@ class ChapterNavigator:
         # Web: puede haberse publicado un capítulo nuevo desde que se guardó.
         try:
             fresh = await self._with_wait(lambda: self._reload(chapter.ref), wait)
+        except TranslationFailed:
+            raise  # no es el final de la novela: la lectura se pausa con aviso
         except LectorError as exc:  # no recuperable: gana la copia guardada
             log.warning("No se pudo revisar el capítulo %s: %s", chapter.ref.locator, exc)
             return None
@@ -186,31 +229,53 @@ class ChapterNavigator:
     async def _reload(self, ref: ChapterRef) -> Chapter:
         fresh = await self._source.load_chapter(ref)
         await self._persist(fresh)
-        self._remember(fresh, ref.locator)
-        return fresh
+        return await self._admit(fresh, ref.locator, foreground=True)
 
-    async def _load_once(self, ref: ChapterRef) -> Chapter:
-        entry = self._locks.setdefault(ref.locator, [asyncio.Lock(), 0])
+    @asynccontextmanager
+    async def _locked(self, locator: str) -> AsyncIterator[None]:
+        """Candado por locator: una sola carga (y traducción) a la vez de cada capítulo."""
+        entry = self._locks.setdefault(locator, [asyncio.Lock(), 0])
         entry[1] += 1
         try:
             async with entry[0]:
-                key = self._canon(ref.locator)
-                cached = self._cache.get(key)
-                if cached is not None:
-                    self._cache.move_to_end(key)
-                    return cached
-                stored = await self._read_stored(ref.locator)
-                if stored is not None:
-                    self._remember(stored, ref.locator)
-                    return stored
-                chapter = await self._source.load_chapter(ref)
-                await self._persist(chapter)
-                self._remember(chapter, ref.locator)
-                return chapter
+                yield
         finally:
             entry[1] -= 1
-            if entry[1] == 0 and self._locks.get(ref.locator) is entry:
-                del self._locks[ref.locator]
+            if entry[1] == 0 and self._locks.get(locator) is entry:
+                del self._locks[locator]
+
+    def _cached(self, locator: str) -> Chapter | None:
+        key = self._canon(locator)
+        cached = self._cache.get(key)
+        if cached is not None:
+            self._cache.move_to_end(key)
+        return cached
+
+    async def _load_once(self, ref: ChapterRef, foreground: bool) -> Chapter:
+        async with self._locked(ref.locator):
+            cached = self._cached(ref.locator)
+            if cached is not None:
+                return cached
+            stored = await self._read_stored(ref.locator)
+            if stored is not None:
+                return await self._admit(stored, ref.locator, foreground)
+            chapter = await self._source.load_chapter(ref)
+            await self._persist(chapter)  # se guarda el original, nunca la traducción
+            return await self._admit(chapter, ref.locator, foreground)
+
+    async def _admit(self, original: Chapter, requested: str, foreground: bool) -> Chapter:
+        """Único punto que traduce: pasa el original al modo del navegador y lo recuerda."""
+        chapter = original
+        if self._localize is not None:
+            if foreground:
+                self._notify_translating(True)
+            try:
+                chapter = await self._localize(original)
+            finally:
+                if foreground:
+                    self._notify_translating(False)
+        self._remember(chapter, requested)
+        return chapter
 
     async def _read_stored(self, locator: str) -> Chapter | None:
         try:
@@ -220,7 +285,9 @@ class ChapterNavigator:
             return None
 
     async def _persist(self, chapter: Chapter) -> None:
-        store = self._store_text  # el valor vivo: puede cambiar durante la lectura
+        # El valor vivo: puede cambiar durante la lectura. Un texto pegado no tiene otra
+        # fuente que el repositorio, así que se guarda siempre.
+        store = self._store_text or self._document.kind == SourceKind.TEXT
         try:
             await self._writes.run(
                 self._repo.save, self._document.doc_id, chapter, store, with_text=store
@@ -242,6 +309,12 @@ class ChapterNavigator:
             self.on_waiting(waiting)
         except Exception:
             log.exception("El aviso de espera de red falló")
+
+    def _notify_translating(self, translating: bool) -> None:
+        try:
+            self.on_translating(translating)
+        except Exception:
+            log.exception("El aviso de traducción falló")
 
     def _end_wait(self, wait: _Wait) -> None:
         if wait.waiting:
@@ -289,7 +362,7 @@ class ChapterNavigator:
                 if ref is None or current.next_candidates:
                     return
                 current = await self._with_wait(
-                    lambda ref=ref: self._load_once(ref), None
+                    lambda ref=ref: self._load_once(ref, False), None
                 )
         except asyncio.CancelledError:
             raise
