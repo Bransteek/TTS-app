@@ -45,8 +45,10 @@ from lector.persistence.repositories import (
     SettingsRepo,
 )
 from lector.services.document_opener import DeferredSource, SourceOpener, check_file, store_opened
-from lector.services.navigator import ChapterNavigator, TextWrites
+from lector.services.navigator import ChapterNavigator, Localize, TextWrites
 from lector.services.progress_writer import ProgressWriter, make_record
+from lector.translate.engine import Translator
+from lector.translate.localize import localize
 from lector.tts.base import AudioClip, clamp_speed
 from lector.tts.engine_manager import EngineManager, EngineState
 
@@ -118,7 +120,15 @@ class Repos:
         return cls(DocumentRepo(conn), ChapterRepo(conn), ProgressRepo(conn))
 
 
-NavigatorFactory = Callable[[ContentSource, Document], ChapterNavigator]
+NavigatorFactory = Callable[[ContentSource, Document, Localize | None], ChapterNavigator]
+
+
+class TranslationModels(Protocol):
+    """El modelo de traducción local: si está en disco y cómo descargarlo."""
+
+    def is_installed(self) -> bool: ...
+
+    async def download(self, progress: Callable[[float], None] | None = None) -> None: ...
 
 
 @dataclass
@@ -133,6 +143,9 @@ class ControllerDeps:
     navigator_factory: NavigatorFactory | None = None
     clock: Callable[[], float] = time.monotonic  # limita el guardado a uno cada 2 s
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep  # esperas propias (guardado, salida)
+    # Sin traductor la traducción está apagada: nunca se detecta ni se traduce.
+    translator: Translator | None = None
+    translation_models: TranslationModels | None = None
 
 
 @dataclass
@@ -190,6 +203,8 @@ class _Session:
     source: ContentSource
     nav: ChapterNavigator
     first: Chapter | None  # el capítulo que devolvió la fuente al abrirla (si se abrió)
+    # Marca de traducción de la obra: None = sin decidir (se lee el original).
+    translate: bool | None = False
 
 
 @dataclass
@@ -198,6 +213,9 @@ class _Launch:
     sentence: int
     show: bool  # posición elegida: se muestra el capítulo en cuanto carga
     mark_on_load: bool  # la marca se calcula al cargar el capítulo
+    # Modo (traducido o no) del progreso desde el que se continúa; si no coincide con el
+    # de la sesión cuando el capítulo está listo, se empieza el capítulo desde el principio.
+    saved_translated: bool | None = None
 
 
 @dataclass
@@ -349,6 +367,7 @@ class ReadingController:
             with_text=store,
         )
         progress = await asyncio.to_thread(self._repos.progress.get, doc.doc_id)
+        chapter = await self._localized_preview(doc, chapter)
         self._preview = (source, doc, chapter)
         self._refresh_session_doc(doc)
         log.info("Abierto %s (documento %s, capítulo índice %s)",
@@ -404,8 +423,11 @@ class ReadingController:
                 pos = progress.position
                 target = self._target_for(session, pos.chapter_locator, pos.chapter_index)
                 self._mark = _Mark(target, pos, progress.last_chunk_id)
-                self._request_save(force=True)
-                self._launch(_Launch(target, resume_sentence(pos), True, False))
+                if progress.translated == bool(session.translate):
+                    # En otro modo la posición no vale: _produce la rehace al cargar.
+                    self._request_save(force=True)
+                self._launch(_Launch(target, resume_sentence(pos), True, False,
+                                     saved_translated=progress.translated))
             else:
                 self._launch(_Launch(self._first_target(session), 0, True, True))
 
@@ -647,10 +669,12 @@ class ReadingController:
 
         Devuelve None si ese documento no está abierto o la página no existe.
         """
+        session = None
         if self._preview is not None and self._preview[1].doc_id == doc_id:
             source, doc, first = self._preview
         elif self._session is not None and self._session.doc.doc_id == doc_id:
-            source, doc, first = self._session.source, self._session.doc, self._session.first
+            session = self._session
+            source, doc, first = session.source, session.doc, session.first
         else:
             return None
         ref = next((r for r in doc.chapters if _page_range_has(r.locator, page)), None)
@@ -660,6 +684,11 @@ class ReadingController:
             chapter = first
         else:
             chapter = await source.load_chapter(ref)
+        # Las frases son las del capítulo tal como se va a leer (traducido o no).
+        if session is not None:
+            chapter = await session.nav.adopt(chapter)
+        elif not chapter.translated:
+            chapter = await self._localized_preview(doc, chapter)
         sentence = next(
             (s for s in chapter.sentences if s.page is not None and s.page >= page), None
         )
@@ -844,16 +873,25 @@ class ReadingController:
         self._end, self._end_held = None, None
         self._relaunch = False
         self._active = True
-        self._loading = not isinstance(launch.target, Chapter)
+        target = launch.target
+        self._loading = not (isinstance(target, Chapter) and self._session.nav.ready(target))
         self._refresh()
         self._producer = asyncio.create_task(self._produce(launch), name="lector:producer")
         self._start_watchdog()
 
     async def _produce(self, launch: _Launch) -> None:
-        nav = self._session.nav
         try:
-            target = launch.target
-            chapter = target if isinstance(target, Chapter) else await nav.get(target)
+            target, nav = launch.target, self._session.nav
+            if isinstance(target, Chapter):
+                chapter = await nav.adopt(target)
+            else:
+                chapter = await nav.get(target)
+            nav = self._session.nav  # pudo rehacerse al decidir el modo de lectura
+            saved = launch.saved_translated
+            if saved is not None and saved != bool(self._session.translate):
+                # Progreso guardado en el otro modo: sus frases no casan, se empieza el capítulo.
+                log.info("El progreso se guardó en otro modo de lectura; el capítulo empieza de nuevo")
+                launch = replace(launch, sentence=0, mark_on_load=True, saved_translated=None)
             index = launch.sentence
             self._chapter_ready(chapter, launch)
             while True:
@@ -1301,15 +1339,40 @@ class ReadingController:
                 if opened.doc_id != doc_id:
                     log.warning("La fuente devolvió otro id (%s); se conserva %s", opened.doc_id, doc_id)
                 doc = replace(opened, doc_id=doc_id)
+        translate = await self._translate_flag(doc_id)
         if self._session is not None:
             await self._session.nav.close()
-        nav = self._make_navigator(source, doc)
+        nav = self._make_navigator(source, doc, bool(translate))
         nav.on_waiting = self._on_nav_waiting
         self._nav_waits = 0
         self._chapter_indexes.clear()
         self._preview = None
-        self._session = _Session(doc, source, nav, first)
+        self._session = _Session(doc, source, nav, first, translate)
         return self._session
+
+    async def _translate_flag(self, doc_id: str) -> bool | None:
+        """Marca de traducción guardada de la obra; sin traductor siempre False."""
+        if self._deps.translator is None:
+            return False
+        return await asyncio.to_thread(self._repos.documents.get_translate, doc_id)
+
+    def _translator_ready(self) -> bool:
+        models = self._deps.translation_models
+        return self._deps.translator is not None and (models is None or models.is_installed())
+
+    async def _localized_preview(self, doc: Document, chapter: Chapter) -> Chapter:
+        """Traducido si la obra está marcada para traducir y el modelo está en disco;
+        si no (o si la traducción falla), el original."""
+        if not self._translator_ready():
+            return chapter
+        try:
+            if await self._translate_flag(doc.doc_id) is not True:
+                return chapter
+            return await localize(chapter, self._deps.translator)
+        except Exception:
+            log.warning("No se pudo traducir la vista previa de %s; se muestra el original",
+                        chapter.ref.locator, exc_info=True)
+            return chapter
 
     def _refresh_session_doc(self, fresh: Document) -> None:
         """Se volvió a abrir el documento de la sesión: toma su lista de capítulos nueva.
@@ -1335,18 +1398,30 @@ class ReadingController:
             locator, self._deps.fetcher, prefix_overrides=overrides or {}
         )
 
-    def _make_navigator(self, source: ContentSource, doc: Document) -> ChapterNavigator:
+    def _make_navigator(self, source: ContentSource, doc: Document,
+                        translate: bool) -> ChapterNavigator:
+        translator = self._deps.translator
+        to_spanish: Localize | None = None
+        if translate and translator is not None:
+            async def to_spanish(chapter: Chapter) -> Chapter:
+                return await localize(chapter, translator)
         if self._deps.navigator_factory is not None:
-            return self._deps.navigator_factory(source, doc)
+            return self._deps.navigator_factory(source, doc, to_spanish)
         s = self._settings
         return ChapterNavigator(
             source, doc, self._repos.chapters, s.store_text,
-            prefetch_ahead=s.prefetch_ahead, wait_max_s=s.wait_max_s,
+            prefetch_ahead=s.prefetch_ahead, wait_max_s=s.wait_max_s, localize=to_spanish,
         )
+
+    @staticmethod
+    def _ready_first(session: _Session) -> Chapter | ChapterRef:
+        """El capítulo de la apertura si ya está en el modo de lectura; si no, su ref."""
+        first = session.first
+        return first if session.nav.ready(first) else first.ref
 
     def _target_for(self, session: _Session, locator: str, index: int | None) -> Chapter | ChapterRef:
         if session.first is not None and session.first.ref.locator == locator:
-            return session.first
+            return self._ready_first(session)
         for ref in session.doc.chapters:
             if ref.locator == locator:
                 return ref
@@ -1354,7 +1429,7 @@ class ReadingController:
 
     def _first_target(self, session: _Session) -> Chapter | ChapterRef:
         if session.first is not None:
-            return session.first
+            return self._ready_first(session)
         if session.doc.chapters:
             return session.doc.chapters[0]
         return ChapterRef(None, "", session.doc.origin)
@@ -1427,6 +1502,7 @@ class ReadingController:
             session.doc, mark.position, mark.chunk_id,
             edge_voice=settings.edge_voice, piper_voice=settings.piper_voice,
             speed=settings.speed, session_state=str(self._state),
+            translated=bool(session.translate),
         )
 
     def _on_save_error(self, exc: Exception) -> None:

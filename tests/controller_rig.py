@@ -147,7 +147,7 @@ class EventLog:
 
 class ControllerRig:
     def __init__(self, db_path, *, opener=None, fetcher=None, clock=None, edge=None, piper=None,
-                 **nav_options):
+                 translator=None, translation_models=None, **nav_options):
         self.clock = clock or FakeClock()
         self.conn = open_database(db_path)
         self.repos = Repos.from_connection(self.conn)
@@ -172,9 +172,13 @@ class ControllerRig:
         self.player = AudioPlayer(self.out, asyncio.get_running_loop(), max_ahead=2)
         self.events = EventLog()
 
-        def navigator(source, document):
+        self.translator = translator
+        self.translation_models = translation_models
+
+        def navigator(source, document, localize=None):
             return ChapterNavigator(
-                source, document, self.repos.chapters, True, sleep=self.clock.sleep, **nav_options
+                source, document, self.repos.chapters, True, sleep=self.clock.sleep,
+                localize=localize, **nav_options
             )
 
         deps = ControllerDeps(
@@ -187,6 +191,8 @@ class ControllerRig:
             navigator_factory=navigator,
             clock=self.save_clock.now,
             sleep=self.save_clock.sleep,
+            translator=translator,
+            translation_models=translation_models,
         )
         self.ctl = ReadingController(deps, self.events)
         self.played: list[tuple[str, int]] = []  # (chunk_id, frase) de cada frase que empezó
@@ -261,6 +267,14 @@ class Outage(list):
 
     def pop(self, index: int = -1):
         return self.error
+
+
+async def start_translated(rig: ControllerRig, locator: str, flag: bool | None = True) -> Document:
+    """Abre `locator`, fija la marca de traducción de la obra a `flag` y empieza a leer."""
+    doc, _, _ = await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+    rig.repos.documents.set_translate(doc.doc_id, flag)
+    await rig.play(doc.doc_id)
+    return doc
 
 
 def story_rig(build, chapters: int = 3, sentences: int = 10, **kwargs):
