@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 
 from lector.content.segmenter import build_chapter_text
-from lector.errors import PageUnreachable
+from lector.errors import (
+    TRANSLATOR_DOWNLOAD_BROKEN, TRANSLATOR_MISSING, PageUnreachable, TranslationFailed,
+)
 from lector.models import Chapter, ChapterRef, Document, Position, SourceKind
 from lector.services.progress_writer import make_record
 from lector.services.reading_controller import SessionState
@@ -550,3 +552,149 @@ async def test_names_only_first_chapter_stays_undecided(controller_rig):
     assert rig.repos.documents.get_translate(STORY_ID) is True
     assert rig.events.heard_at[1] == ("CAP 2", 0)
     assert all(is_upper(s[1]) for s in rig.events.sentences[1:])
+
+
+# --- fallo de traducción: pausa con aviso ------------------------------------------
+
+
+def _breakable(chapter: int | None = None, message: str | None = None):
+    """`fn` que falla mientras `broken["on"]`: solo con los textos del capítulo
+    `chapter` (todos si es None)."""
+    broken = {"on": True}
+
+    def fn(text: str) -> str:
+        hit = chapter is None or f"capítulo {chapter}" in text or text == f"Cap {chapter}"
+        if broken["on"] and hit:
+            raise TranslationFailed(message)
+        return text.upper()
+
+    return fn, broken
+
+
+async def test_translation_failure_pauses_with_notice(controller_rig):
+    translator = FakeTranslator(failures=[TranslationFailed()])
+    rig = translating_rig(controller_rig, translator)
+    await start_translated(rig, story_ref(1).locator)
+    await until(lambda: rig.events.notices)
+    await settle()
+
+    assert rig.ctl.state is SessionState.PAUSED
+    assert ("warn", TranslationFailed.user_message) in rig.events.notices
+    assert SessionState.WAITING_NETWORK not in rig.events.states
+    assert len(translator.calls) == 1
+    assert rig.events.sentences == []
+
+
+async def test_resume_retries_translation(controller_rig):
+    translator = FakeTranslator(failures=[TranslationFailed()])
+    rig = translating_rig(controller_rig, translator)
+    await start_translated(rig, story_ref(1).locator)
+    await until(lambda: rig.ctl.state is SessionState.PAUSED and rig.events.notices)
+    shown = len(rig.events.documents)
+
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at == [("CAP 1", 0)]
+    assert is_upper(rig.events.sentences[0][1])
+    assert rig.events.documents[shown:]
+    assert rig.events.documents[-1][1].ref.locator == story_ref(1).locator
+    assert rig.events.documents[-1][1].translated is True
+
+
+async def test_failure_on_next_chapter_holds_after_queue(controller_rig):
+    fn, broken = _breakable(chapter=2)
+    rig = translating_rig(controller_rig, FakeTranslator(fn=fn))
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(10)
+    await until(lambda: rig.ctl.state is SessionState.PAUSED)
+
+    assert rig.events.heard_at == [("CAP 1", k) for k in range(10)]
+    assert ("warn", TranslationFailed.user_message) in rig.events.notices
+    assert SessionState.WAITING_NETWORK not in rig.events.states
+
+    broken["on"] = False
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at[10:] == [("CAP 2", 0)]
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+
+
+async def test_model_deleted_mid_session(controller_rig):
+    fn, broken = _breakable(message=TRANSLATOR_MISSING)
+    broken["on"] = False
+    models = FakeTranslationModels(installed=True)
+    rig = translating_rig(controller_rig, FakeTranslator(fn=fn), models)
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    rig.source.gate = asyncio.Event()  # el capítulo 2 aún no llega (ni traducido)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(2)
+    models.installed = False  # alguien borró el modelo mientras se leía
+    broken["on"] = True
+    rig.source.gate.set()
+    await rig.hear(8)
+    await until(lambda: rig.ctl.state is SessionState.PAUSED)
+
+    assert ("warn", TRANSLATOR_MISSING) in rig.events.notices
+    assert models.downloads == 0
+
+    broken["on"] = False
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+
+    assert models.downloads == 1
+    assert rig.events.heard_at[10:] == [("CAP 2", 0)]
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+
+
+async def test_broken_download_holds(controller_rig):
+    models = FakeTranslationModels(installed=False,
+                                   failures=[TranslationFailed(TRANSLATOR_DOWNLOAD_BROKEN)])
+    rig = translating_rig(controller_rig, models=models)
+    await start_translated(rig, story_ref(1).locator)
+    await until(lambda: rig.ctl.state is SessionState.PAUSED and rig.events.notices)
+
+    assert ("warn", TRANSLATOR_DOWNLOAD_BROKEN) in rig.events.notices
+    assert SessionState.WAITING_NETWORK not in rig.events.states
+    assert models.downloads == 1
+    assert rig.events.sentences == []
+
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(2)
+
+    assert models.downloads == 2
+    assert rig.events.heard_at == [("CAP 1", 0), ("CAP 1", 1)]
+    assert all(is_upper(s[1]) for s in rig.events.sentences)
+
+
+async def test_manual_jump_translation_failure_stays(controller_rig):
+    fn, _ = _breakable(chapter=2)
+    rig = translating_rig(controller_rig, FakeTranslator(fn=fn))
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(1)
+
+    await asyncio.wait_for(rig.ctl.next_chapter(), WAIT_S)
+    await rig.hear(1)
+
+    assert ("warn", TranslationFailed.user_message) in rig.events.notices
+    assert rig.events.heard_at == [("CAP 1", 0), ("CAP 1", 1)]
+    assert rig.ctl.state is SessionState.READING
+
+
+
+async def test_resume_after_first_failure_keeps_start_page(controller_rig):
+    translator = FakeTranslator(fn=lambda p: p.upper() + " EXTRA.",
+                                failures=[TranslationFailed()])
+    rig = _english_pdf_rig(controller_rig, translator)
+    await asyncio.wait_for(rig.ctl.open(PDF_LOCATOR), WAIT_S)
+    pos = await asyncio.wait_for(rig.ctl.locate_page(PDF_ID, 2), WAIT_S)
+    await rig.play(PDF_ID, pos)
+    await until(lambda: rig.ctl.state is SessionState.PAUSED and rig.events.notices)
+
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.sentences[0][1] == "HE WAS IN THE HOUSE WITH HIS DOG."  # la página 2
+    record = await rig.saved(PDF_ID)
+    assert (record.position.page, record.translated) == (2, True)

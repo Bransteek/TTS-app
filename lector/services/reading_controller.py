@@ -35,6 +35,7 @@ from lector.errors import (
     ChapterLoopDetected,
     EdgeVoiceUnavailable,
     LectorError,
+    TranslationFailed,
 )
 from lector.models import Chapter, ChapterRef, Chunk, Document, Position, Sentence, SourceKind
 from lector.persistence.repositories import (
@@ -465,14 +466,15 @@ class ReadingController:
             await self._relaunch_held()
 
     async def _relaunch_held(self) -> None:
-        """Tras una pausa por falta de voz: se vuelve a probar todo desde lo que no sonó."""
+        """Tras una pausa por falta de voz o de traducción: se vuelve a probar todo desde
+        lo que no sonó (el relanzamiento vuelve a descargar el traductor si falta)."""
         async with self._lock:
             if not self._relaunch or not self._active or self._closed or self._paused:
                 return
             self._relaunch = False
             self._em.reset()  # quizá cambió la voz o se instaló Piper: se prueba de nuevo
             target, index = self._next_unqueued
-            if isinstance(target, Chapter):
+            if isinstance(target, Chapter) and self._shown_locator is not None:
                 self._launch(_Launch(target, index, False, False))
             elif self._last_launch is not None:
                 self._launch(self._last_launch)
@@ -977,9 +979,10 @@ class ReadingController:
             if self._closed:
                 log.debug("Productor detenido durante el cierre: %s", exc)
                 return
-            if isinstance(exc, EdgeVoiceUnavailable):
-                # Sin voz que pueda leer: se pausa al acabar la cola, sin saltar nada.
-                log.warning("No hay voz disponible para seguir; la lectura queda en pausa")
+            if isinstance(exc, (EdgeVoiceUnavailable, TranslationFailed)):
+                # Sin voz que pueda leer, o sin traducción (nunca se lee inglés con la voz
+                # española): se pausa al acabar la cola, sin saltar nada.
+                log.warning("La lectura queda en pausa: %s", exc.user_message)
                 self._request_save(force=True)
                 self._finish(_End(SessionState.PAUSED, ("warn", exc.user_message), hold=True))
                 return
