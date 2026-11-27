@@ -1,0 +1,166 @@
+"""Descarga, instalación y borrado del modelo de traducción local (CTranslate2)."""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import stat
+import zipfile
+import zlib
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
+
+import httpx
+
+from ..errors import TRANSLATOR_DOWNLOAD_BROKEN, PageUnreachable, TranslationFailed
+
+MODEL_URL = "https://argos-net.com/v1/translate-en_es-1_0.argosmodel"
+ALLOWED_HOST = "argos-net.com"
+MODEL_BYTES = 87_503_191
+MAX_DOWNLOAD_BYTES = 200_000_000
+MAX_EXTRACTED_BYTES = 400_000_000
+MODEL_SUBDIR = "en_es"
+TRANSLATE_MODELS_DIRNAME = "translate-models"
+
+_PART_NAME = ".part-en_es.zip"
+_TMP_NAME = ".tmp-en_es"
+_TIMEOUT = httpx.Timeout(30.0, connect=15.0)
+_REQUIRED = (("model", "model.bin"), ("sentencepiece.model",))
+
+
+def _broken() -> TranslationFailed:
+    return TranslationFailed(TRANSLATOR_DOWNLOAD_BROKEN)
+
+
+def _safe_member(name: str) -> PurePosixPath:
+    """Devuelve la ruta del miembro o lanza si es absoluta o sale del destino."""
+    if not name or "\\" in name or "\x00" in name or name.startswith("/"):
+        raise _broken()
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or (path.parts and ":" in path.parts[0]):
+        raise _broken()
+    return path
+
+
+class TranslationModelManager:
+    def __init__(self, directory: Path, transport: httpx.AsyncBaseTransport | None = None):
+        self.directory = Path(directory)
+        self._transport = transport
+        self._lock = asyncio.Lock()
+
+    @property
+    def model_dir(self) -> Path:
+        return self.directory / MODEL_SUBDIR
+
+    def is_installed(self) -> bool:
+        return (self.model_dir / "model" / "model.bin").is_file() and (
+            self.model_dir / "sentencepiece.model"
+        ).is_file()
+
+    def installed_bytes(self) -> int:
+        if not self.model_dir.is_dir():
+            return 0
+        total = 0
+        for p in self.model_dir.rglob("*"):
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def delete(self) -> None:
+        shutil.rmtree(self.model_dir, ignore_errors=True)
+
+    async def download(self, progress: Callable[[float], None] | None = None) -> None:
+        async with self._lock:
+            if self.is_installed():
+                if progress:
+                    progress(1.0)
+                return
+            part = self.directory / _PART_NAME
+            tmp = self.directory / _TMP_NAME
+            try:
+                await self._fetch(part, progress)
+                await asyncio.to_thread(self._install, part, tmp)
+            finally:
+                part.unlink(missing_ok=True)
+                shutil.rmtree(tmp, ignore_errors=True)
+            if progress:
+                progress(1.0)
+
+    async def _fetch(self, part: Path, progress) -> None:
+        if httpx.URL(MODEL_URL).host != ALLOWED_HOST:
+            raise ValueError("Host de descarga no permitido")
+        try:
+            async with httpx.AsyncClient(
+                timeout=_TIMEOUT, follow_redirects=True, transport=self._transport
+            ) as client:
+                async with client.stream("GET", MODEL_URL) as resp:
+                    if resp.url.scheme != "https":
+                        raise _broken()
+                    if resp.status_code >= 500:
+                        raise PageUnreachable()
+                    if resp.status_code >= 400:
+                        raise _broken()
+                    length = int(resp.headers.get("content-length") or 0)
+                    if length > MAX_DOWNLOAD_BYTES:
+                        raise _broken()
+                    total = length or MODEL_BYTES
+                    self.directory.mkdir(parents=True, exist_ok=True)
+                    got = 0
+                    with open(part, "wb") as fh:
+                        async for data in resp.aiter_bytes(65536):
+                            got += len(data)
+                            if got > MAX_DOWNLOAD_BYTES:
+                                raise _broken()
+                            fh.write(data)
+                            if progress:
+                                progress(min(got / total, 0.99))
+                    if length and got != length:
+                        raise PageUnreachable()
+        except (httpx.HTTPError, OSError) as exc:
+            raise PageUnreachable() from exc
+
+    def _install(self, part: Path, tmp: Path) -> None:
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        try:
+            with zipfile.ZipFile(part) as zf:
+                self._extract(zf, tmp)
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as exc:
+            raise _broken() from exc
+        if not all((tmp / MODEL_SUBDIR).joinpath(*req).is_file() for req in _REQUIRED):
+            raise _broken()
+        shutil.rmtree(self.model_dir, ignore_errors=True)
+        os.replace(tmp / MODEL_SUBDIR, self.model_dir)
+
+    @staticmethod
+    def _extract(zf: zipfile.ZipFile, tmp: Path) -> None:
+        infos = zf.infolist()
+        selected = []
+        for info in infos:
+            path = _safe_member(info.filename)  # se valida cada miembro, también los ignorados
+            if stat.S_ISLNK(info.external_attr >> 16):
+                raise _broken()
+            parts = path.parts
+            if not parts or parts[0] != MODEL_SUBDIR or info.is_dir():
+                continue
+            if len(parts) > 1 and parts[1] == "stanza":
+                continue
+            selected.append((info, path))
+        if sum(i.file_size for i, _ in selected) > MAX_EXTRACTED_BYTES:
+            raise _broken()
+        written = 0
+        root = tmp.resolve()
+        for info, path in selected:
+            dest = (tmp / Path(*path.parts)).resolve()
+            if not dest.is_relative_to(root):
+                raise _broken()
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(dest, "wb") as out:
+                while chunk := src.read(1 << 20):
+                    written += len(chunk)
+                    if written > MAX_EXTRACTED_BYTES:
+                        raise _broken()
+                    out.write(chunk)

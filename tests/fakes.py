@@ -317,3 +317,33 @@ class FakeTranslator:
             return [self.fn(p) if p else "" for p in paragraphs]
         finally:
             self.active -= 1
+
+
+class FakeTranslationModels:
+    """Gestor de modelo falso: cuenta descargas y puede esperar un `gate` o fallar."""
+
+    def __init__(
+        self,
+        installed: bool = True,
+        failures: list[Exception] | None = None,
+        gate: asyncio.Event | None = None,
+    ):
+        self.installed = installed
+        self.failures = failures if failures is not None else []
+        self.gate = gate
+        self.downloads = 0
+
+    def is_installed(self) -> bool:
+        return self.installed
+
+    async def download(self, progress: Callable[[float], None] | None = None) -> None:
+        self.downloads += 1
+        if progress:
+            progress(0.5)
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.failures:
+            raise self.failures.pop(0)
+        self.installed = True
+        if progress:
+            progress(1.0)
