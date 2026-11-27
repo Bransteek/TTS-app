@@ -9,8 +9,10 @@ from lector.models import Chunk, Paragraph, Sentence, make_chunk_id
 MAX_SENTENCE_CHARS = 600
 
 _UPPER = "A-ZÁÉÍÓÚÑÜ"
+# Una frase nueva empieza en mayúscula, «¿», «¡», guion de diálogo o comilla de
+# apertura (las traducciones de novelas ligeras suelen usar “…” en los diálogos).
 _BOUNDARY = re.compile(
-    r"(?:\.\.\.|[.!?…])+[»”\"')]*(?=\s+(?:[" + _UPPER + r"¿¡«]|—))"
+    r"(?:\.\.\.|[.!?…])+[»”’\"')]*(?=\s+(?:[" + _UPPER + r"¿¡«“‘\"]|—))"
 )
 _WORD_BEFORE = re.compile(r"(\w+)$")
 _ABBREVIATIONS = {

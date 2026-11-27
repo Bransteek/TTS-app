@@ -42,6 +42,21 @@ def test_splits_after_closing_quotes_and_ellipsis():
     assert len(split_sentences("Siguió… y paró.")) == 1
 
 
+
+def test_splits_before_english_style_dialogue_quotes():
+    """Las traducciones de novelas ligeras suelen abrir el diálogo con “…”."""
+    assert split_sentences_text("“Ah…” dijo Liz. “Buenos días.” “¿Qué?”") == [
+        "“Ah…” dijo Liz.", "“Buenos días.”", "“¿Qué?”",
+    ]
+    assert split_sentences_text('Se fue. "Vuelve," gritó. ‘Nunca.’') == [
+        "Se fue.", '"Vuelve," gritó.', "‘Nunca.’",
+    ]
+    assert len(split_sentences("“Vamos,” dijo. “no” fue la respuesta.")) == 2
+
+
+def split_sentences_text(text):
+    return [text[a:b] for a, b in split_sentences(text)]
+
 def test_offsets_roundtrip():
     text, paragraphs, sentences = _build(
         "Hola. ¿Qué tal? —Bien, gracias.", "El Sr. Park llegó. «Dijo hola.» Fin."
