@@ -718,3 +718,102 @@ async def test_resume_after_decide_failure_continues_with_next_chapter(controlle
     record = await rig.saved()
     assert record.position.chapter_locator == story_ref(2).locator
     assert record.translated is True
+
+
+# --- cambiar la marca a mitad de lectura ---------------------------------------------
+
+
+async def test_toggle_off_restarts_chapter_in_original(controller_rig):
+    rig = translating_rig(controller_rig)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(4)
+    assert rig.events.heard_at[-1] == ("CAP 1", 3)
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, False), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at[-1] == ("Cap 1", 0)
+    assert rig.events.sentences[-1][1] == "Frase 0 del capítulo 1."
+    assert rig.repos.documents.get_translate(STORY_ID) is False
+    assert rig.events.documents[-1][1].translated is False
+
+
+async def test_toggle_on_restarts_chapter_translated(controller_rig):
+    rig = translating_rig(controller_rig)
+    await start_translated(rig, story_ref(1).locator, flag=False)
+    await rig.hear(4)
+    assert rig.events.heard_at[-1] == ("Cap 1", 3)
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, True), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at[-1] == ("CAP 1", 0)
+    assert rig.events.sentences[-1][1] == "FRASE 0 DEL CAPÍTULO 1."
+    assert rig.repos.documents.get_translate(STORY_ID) is True
+    assert rig.events.documents[-1][1].translated is True
+
+
+async def test_toggle_while_prefetch_translating(controller_rig):
+    translator = FakeTranslator()
+    rig = translating_rig(controller_rig, translator)
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    rig.source.gate = asyncio.Event()  # el capítulo 2 aún no llega
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(1)
+    assert is_upper(rig.events.sentences[-1][1])
+    translator.gate = asyncio.Event()
+    rig.source.gate.set()  # la precarga del 2 llega y se queda traduciendo
+    await until(lambda: translator.active == 1)
+    heard = len(rig.events.sentences)
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, False), WAIT_S)
+    translator.gate.set()
+    await rig.hear(11)
+
+    after = rig.events.heard_at[heard:]
+    assert after == [("Cap 1", k) for k in range(10)] + [("Cap 2", 0)]
+    assert not any(is_upper(s[1]) for s in rig.events.sentences[heard:])
+    assert translator.max_active == 1
+    assert translator.active == 0
+
+
+async def test_toggle_while_paused_stays_paused(controller_rig):
+    rig = translating_rig(controller_rig)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(3)
+    await asyncio.wait_for(rig.ctl.pause(), WAIT_S)
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, False), WAIT_S)
+    await settle()
+
+    assert rig.ctl.state is SessionState.PAUSED
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+    assert rig.events.heard_at[-1] == ("Cap 1", 0)
+    assert rig.events.sentences[-1][1] == "Frase 0 del capítulo 1."
+
+
+async def test_toggle_without_session_only_saves(controller_rig):
+    translator = FakeTranslator()
+    rig = translating_rig(controller_rig, translator)
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, True), WAIT_S)
+    await settle()
+
+    assert rig.repos.documents.get_translate(STORY_ID) is True
+    assert rig.producers() == 0
+    assert rig.events.sentences == []
+    assert translator.calls == []
+
+
+async def test_toggle_saves_mode_in_progress(controller_rig):
+    rig = translating_rig(controller_rig)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(4)
+    assert (await rig.saved()).translated is True
+
+    await asyncio.wait_for(rig.ctl.set_translate(STORY_ID, False), WAIT_S)
+
+    await rig.written(lambda r: r.translated is False and r.position.sentence_index == -1
+                      and r.position.chapter_locator == story_ref(1).locator)

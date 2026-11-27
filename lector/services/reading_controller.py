@@ -668,6 +668,43 @@ class ReadingController:
         if not on:
             await self._text_writes.drain()
 
+    async def set_translate(self, doc_id: str, on: bool) -> None:
+        """Leer o no traducida la obra `doc_id` (la marca se guarda).
+
+        Si es la obra que se está leyendo, el capítulo actual vuelve a empezar desde la
+        primera frase en el modo nuevo: nada del modo anterior suena después (ni lo que
+        había en cola ni la precarga, que se cancela antes de traducir nada). Una pausa se
+        respeta. Sin traductor no hace nada.
+        """
+        if self._deps.translator is None:
+            return
+        async with self._lock:
+            await asyncio.to_thread(self._repos.documents.set_translate, doc_id, on)
+            session = self._session
+            if self._closed or session is None or session.doc.doc_id != doc_id:
+                return
+            if not self._active:
+                await self._rebuild_navigator(on)
+                return
+            current = self._current_ref()
+            self._epoch += 1
+            await self._cancel_producer()  # antes de clear(): ningún enqueue se cuela después
+            self._player.clear()
+            self._planned.clear()
+            await self._rebuild_navigator(on)  # cancela la precarga del modo anterior
+            log.info("La obra %s pasa a leerse %s", doc_id, "traducida" if on else "en original")
+            self._shown_locator = None
+            self._launch(_Launch(current, 0, True, True))
+
+    def _current_ref(self) -> ChapterRef:
+        """Capítulo que suena o, si no suena nada, el que se está preparando.
+
+        Solo con lectura en marcha: entonces `_next_unqueued` siempre está puesto.
+        """
+        playing = self._playing()
+        target = playing[0] if playing is not None else self._next_unqueued[0]
+        return target.ref if isinstance(target, Chapter) else target
+
     async def set_chunk_limits(
         self, edge_max_chars: int, edge_max_sentences: int, piper_max_chars: int
     ) -> None:
