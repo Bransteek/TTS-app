@@ -195,6 +195,8 @@ class _Mark:
     chapter: Chapter | ChapterRef
     position: Position
     chunk_id: str | None
+    # Modo de lectura (traducido o no) en que se cuentan las frases de `position`.
+    translated: bool = False
 
 
 @dataclass(eq=False)
@@ -422,10 +424,10 @@ class ReadingController:
             elif progress is not None:
                 pos = progress.position
                 target = self._target_for(session, pos.chapter_locator, pos.chapter_index)
-                self._mark = _Mark(target, pos, progress.last_chunk_id)
-                if progress.translated == bool(session.translate):
-                    # En otro modo la posición no vale: _produce la rehace al cargar.
-                    self._request_save(force=True)
+                # La marca conserva el modo en que se guardó: si no es el de la sesión,
+                # _produce la rehace al cargar el capítulo; hasta entonces se guarda tal cual.
+                self._mark = _Mark(target, pos, progress.last_chunk_id, progress.translated)
+                self._request_save(force=True)
                 self._launch(_Launch(target, resume_sentence(pos), True, False,
                                      saved_translated=progress.translated))
             else:
@@ -685,8 +687,14 @@ class ReadingController:
         else:
             chapter = await source.load_chapter(ref)
         # Las frases son las del capítulo tal como se va a leer (traducido o no).
+        # Si la traducción falla, como en la vista previa: se avisa en el registro y se
+        # responde con el capítulo tal cual (la página sigue valiendo para saltar).
         if session is not None:
-            chapter = await session.nav.adopt(chapter)
+            try:
+                chapter = await session.nav.adopt(chapter)
+            except Exception:
+                log.warning("No se pudo traducir %s para buscar la página %s; se usa el original",
+                            ref.locator, page, exc_info=True)
         elif not chapter.translated:
             chapter = await self._localized_preview(doc, chapter)
         sentence = next(
@@ -1264,7 +1272,8 @@ class ReadingController:
             char_offset=sentence.end,
             page=self._page_of(planned.chapter, sentence),
         )
-        self._mark = _Mark(planned.chapter, position, planned.chunk.chunk_id)
+        self._mark = _Mark(planned.chapter, position, planned.chunk.chunk_id,
+                           planned.chapter.translated)
 
     def _set_mark_before(self, chapter: Chapter, index: int) -> None:
         """Marca como confirmada la frase anterior a `index` (-1 si es la primera)."""
@@ -1282,7 +1291,7 @@ class ReadingController:
         position = Position(
             self._chapter_index(chapter), chapter.ref.locator, paragraph, sentence_index, offset, page
         )
-        self._mark = _Mark(chapter, position, None)
+        self._mark = _Mark(chapter, position, None, chapter.translated)
 
     @staticmethod
     def _page_of(chapter: Chapter, sentence: Sentence) -> int | None:
@@ -1358,16 +1367,17 @@ class ReadingController:
 
     def _translator_ready(self) -> bool:
         models = self._deps.translation_models
-        return self._deps.translator is not None and (models is None or models.is_installed())
+        return (self._deps.translator is not None and models is not None
+                and models.is_installed())
 
     async def _localized_preview(self, doc: Document, chapter: Chapter) -> Chapter:
         """Traducido si la obra está marcada para traducir y el modelo está en disco;
         si no (o si la traducción falla), el original."""
         if not self._translator_ready():
             return chapter
+        if await self._translate_flag(doc.doc_id) is not True:
+            return chapter
         try:
-            if await self._translate_flag(doc.doc_id) is not True:
-                return chapter
             return await localize(chapter, self._deps.translator)
         except Exception:
             log.warning("No se pudo traducir la vista previa de %s; se muestra el original",
@@ -1502,7 +1512,7 @@ class ReadingController:
             session.doc, mark.position, mark.chunk_id,
             edge_voice=settings.edge_voice, piper_voice=settings.piper_voice,
             speed=settings.speed, session_state=str(self._state),
-            translated=bool(session.translate),
+            translated=mark.translated,
         )
 
     def _on_save_error(self, exc: Exception) -> None:

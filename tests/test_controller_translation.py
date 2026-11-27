@@ -7,7 +7,7 @@ from lector.content.segmenter import build_chapter_text
 from lector.models import Chapter, ChapterRef, Document, Position, SourceKind
 from lector.services.progress_writer import make_record
 from tests.controller_rig import (
-    STORY_ID, WAIT_S, fake_opener, start_translated, story_ref, story_rig,
+    STORY_ID, WAIT_S, fake_opener, start_translated, story_ref, story_rig, until,
 )
 from tests.fakes import FakeSource, FakeTranslationModels, FakeTranslator
 
@@ -98,6 +98,34 @@ async def test_preview_original_when_translation_fails(controller_rig):
     assert chapter.text == rig.source.chapters[locator].text
 
 
+async def test_preview_original_when_model_missing(controller_rig):
+    translator = FakeTranslator()
+    rig = story_rig(controller_rig, translator=translator,
+                    translation_models=FakeTranslationModels(installed=False))
+    locator = story_ref(1).locator
+    await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+    rig.repos.documents.set_translate(STORY_ID, True)
+
+    _, chapter, _ = await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+
+    assert chapter.translated is False
+    assert chapter.text == rig.source.chapters[locator].text
+    assert translator.calls == []
+
+
+async def test_preview_original_without_translation_models(controller_rig):
+    translator = FakeTranslator()
+    rig = story_rig(controller_rig, translator=translator)
+    locator = story_ref(1).locator
+    await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+    rig.repos.documents.set_translate(STORY_ID, True)
+
+    _, chapter, _ = await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+
+    assert chapter.translated is False
+    assert translator.calls == []
+
+
 async def test_flag_off_reads_original(controller_rig):
     translator = FakeTranslator()
     rig = translating_rig(controller_rig, translator)
@@ -169,24 +197,59 @@ async def test_resume_keeps_position_when_mode_matches(controller_rig):
     assert is_upper(rig.events.sentences[0][1])
 
 
+async def test_pause_before_translation_keeps_saved_mode(controller_rig):
+    gate = asyncio.Event()
+    rig = translating_rig(controller_rig, FakeTranslator(gate=gate))
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    rig.repos.documents.set_translate(STORY_ID, True)
+    _saved_progress(rig, translated=False)
+
+    await rig.play(STORY_ID)
+    await until(lambda: rig.translator.active == 1)  # traduciendo el capítulo 2
+    await asyncio.wait_for(rig.ctl.pause(), WAIT_S)
+
+    record = await rig.saved()
+    assert record.translated is False  # la posición sigue en el modo en que se guardó
+    assert record.position.sentence_index == 5
+    assert record.position.chapter_locator == story_ref(2).locator
+
+    gate.set()
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(2)
+
+    assert rig.events.heard_at[:2] == [("CAP 2", 0), ("CAP 2", 1)]
+    record = await rig.saved()
+    assert record.translated is True
+    assert record.position.sentence_index == 0
+
+
 # --- locate_page -------------------------------------------------------------------
 
 PDF_ID = "libro"
 PDF_LOCATOR = "pages:1-2"
 
 
-def _pdf_rig(controller_rig, translator):
+PDF_LOCATOR_2 = "pages:3-4"
+
+
+def _pdf_chapter(index: int, locator: str, first_page: int, prev=None, nxt=None) -> Chapter:
+    p1, p2 = first_page, first_page + 1
     text, paras, sents = build_chapter_text([
-        ("Uno de la primera. Dos de la primera.", 1),
-        ("Tres de la segunda. Cuatro de la segunda.", 2),
+        (f"Uno de la {p1}. Dos de la {p1}.", p1),
+        (f"Tres de la {p2}. Cuatro de la {p2}.", p2),
     ])
-    ref = ChapterRef(0, "Libro", PDF_LOCATOR)
-    chapter = Chapter(ref, "Libro", text, paras, sents, None, None)
+    return Chapter(ChapterRef(index, "Libro", locator), "Libro", text, paras, sents, nxt, prev)
+
+
+def _pdf_rig(controller_rig, translator, **nav_options):
+    ref1, ref2 = ChapterRef(0, "Libro", PDF_LOCATOR), ChapterRef(1, "Libro", PDF_LOCATOR_2)
+    chapter = _pdf_chapter(0, PDF_LOCATOR, 1, nxt=ref2)
+    second = _pdf_chapter(1, PDF_LOCATOR_2, 3, prev=ref1)
     doc = Document(PDF_ID, SourceKind.PDF, "/no/existe/libro.pdf", "Libro", None, None,
-                   None, [ref])
-    source = FakeSource({PDF_LOCATOR: chapter})
+                   None, [ref1, ref2])
+    source = FakeSource({PDF_LOCATOR: chapter, PDF_LOCATOR_2: second})
     rig = controller_rig(opener=fake_opener(source, doc), translator=translator,
-                         translation_models=FakeTranslationModels(installed=True))
+                         translation_models=FakeTranslationModels(installed=True), **nav_options)
     return rig, chapter
 
 
@@ -205,8 +268,28 @@ async def test_locate_page_uses_translated_sentences(controller_rig):
 
     await rig.play(PDF_ID, pos)
     await rig.hear(1)
-    assert rig.events.sentences[0][1] == "Tres de la segunda."
+    assert rig.events.sentences[0][1] == "Tres de la 2."
     assert rig.events.sentences[0][2] == 3
 
     pos = await asyncio.wait_for(rig.ctl.locate_page(PDF_ID, 2), WAIT_S)  # en lectura
     assert pos.sentence_index == 3
+    pos = await asyncio.wait_for(rig.ctl.locate_page(PDF_ID, 4), WAIT_S)  # otro capítulo
+    assert (pos.chapter_locator, pos.sentence_index) == (PDF_LOCATOR_2, 3)
+
+
+async def test_locate_page_falls_back_to_original_when_translation_fails(controller_rig):
+    translator = FakeTranslator(fn=lambda p: p + " Extra.")
+    rig, _ = _pdf_rig(controller_rig, translator, prefetch_ahead=0)  # el 2 sin traducir
+    await asyncio.wait_for(rig.ctl.open(PDF_LOCATOR), WAIT_S)
+    rig.repos.documents.set_translate(PDF_ID, True)
+
+    translator.failures.append(RuntimeError("roto"))  # vista previa
+    pos = await asyncio.wait_for(rig.ctl.locate_page(PDF_ID, 2), WAIT_S)
+    assert pos.sentence_index == 2  # la del original
+
+    rig.settings.set("continuous", False)  # que la lectura no llegue al capítulo 2
+    await rig.play(PDF_ID)
+    await rig.hear(1)
+    translator.failures.append(RuntimeError("roto"))  # en lectura, capítulo aún no traducido
+    pos = await asyncio.wait_for(rig.ctl.locate_page(PDF_ID, 4), WAIT_S)
+    assert (pos.chapter_locator, pos.sentence_index) == (PDF_LOCATOR_2, 2)
