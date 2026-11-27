@@ -668,20 +668,6 @@ async def test_broken_download_holds(controller_rig):
     assert all(is_upper(s[1]) for s in rig.events.sentences)
 
 
-async def test_manual_jump_translation_failure_stays(controller_rig):
-    fn, _ = _breakable(chapter=2)
-    rig = translating_rig(controller_rig, FakeTranslator(fn=fn))
-    await start_translated(rig, story_ref(1).locator)
-    await rig.hear(1)
-
-    await asyncio.wait_for(rig.ctl.next_chapter(), WAIT_S)
-    await rig.hear(1)
-
-    assert ("warn", TranslationFailed.user_message) in rig.events.notices
-    assert rig.events.heard_at == [("CAP 1", 0), ("CAP 1", 1)]
-    assert rig.ctl.state is SessionState.READING
-
-
 async def test_resume_after_first_failure_keeps_start_page(controller_rig):
     # Cubre la condición `_shown_locator` de _relaunch_held: se relanza _last_launch.
     translator = FakeTranslator(fn=lambda p: p.upper() + " EXTRA.",
@@ -856,3 +842,143 @@ async def test_toggle_save_before_load_keeps_old_mode(controller_rig):
 
     translator.gate.set()
     await rig.written(lambda r: r.translated is True and r.position.sentence_index == -1)
+
+
+# --- revisión final ----------------------------------------------------------------
+
+
+async def test_choose_next_keeps_stored_original(controller_rig):
+    rig = translating_rig(controller_rig)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(1)
+
+    await asyncio.wait_for(rig.ctl.choose_next(story_ref(3)), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at[-1] == ("CAP 3", 0)
+    stored = rig.repos.chapters.get_text(STORY_ID, story_ref(1).locator)
+    assert stored.text == rig.source.chapters[story_ref(1).locator].text
+    assert stored.title == "Cap 1"
+    assert stored.next_ref.locator == story_ref(3).locator
+
+
+async def test_manual_jump_downloads_missing_model(controller_rig):
+    models = FakeTranslationModels(installed=True)
+
+    def fn(text: str) -> str:
+        if not models.installed:
+            raise TranslationFailed(TRANSLATOR_MISSING)
+        return text.upper()
+
+    rig = translating_rig(controller_rig, FakeTranslator(fn=fn), models)
+    rig.settings.set("continuous", False)  # solo el salto busca el capítulo 2
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    rig.source.gate = asyncio.Event()  # la precarga del 2 aún no llega (ni traducida)
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(1)
+    models.installed = False  # alguien borró el modelo mientras se leía
+
+    jump = asyncio.create_task(rig.ctl.next_chapter())
+    await until(lambda: models.downloads == 1)
+    rig.source.gate.set()
+    await asyncio.wait_for(jump, WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at[-1] == ("CAP 2", 0)
+    assert ("warn", TRANSLATOR_MISSING) not in rig.events.notices
+
+
+async def test_manual_jump_translation_failure_holds_and_resume_retries(controller_rig):
+    fn, broken = _breakable(chapter=2)
+    rig = translating_rig(controller_rig, FakeTranslator(fn=fn))
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(1)
+
+    await asyncio.wait_for(rig.ctl.next_chapter(), WAIT_S)
+    await settle()
+
+    assert rig.ctl.state is SessionState.PAUSED
+    assert ("warn", TranslationFailed.user_message) in rig.events.notices
+    record = await rig.saved()
+    assert record.position.chapter_locator == story_ref(1).locator
+
+    broken["on"] = False
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+
+    assert rig.events.heard_at[-1] == ("CAP 2", 0)
+    assert is_upper(rig.events.sentences[-1][1])
+
+
+async def test_go_to_chapter_translation_failure_holds(controller_rig):
+    fn, broken = _breakable(chapter=3)
+    rig = translating_rig(controller_rig, FakeTranslator(fn=fn))
+    await start_translated(rig, story_ref(1).locator)
+    await rig.hear(1)
+
+    assert not await asyncio.wait_for(
+        rig.ctl.go_to_chapter(STORY_ID, story_ref(3).locator), WAIT_S)
+    await settle()
+    assert rig.ctl.state is SessionState.PAUSED
+
+    broken["on"] = False
+    await asyncio.wait_for(rig.ctl.resume(), WAIT_S)
+    await rig.hear(1)
+    assert rig.events.heard_at[-1] == ("CAP 3", 0)
+
+
+async def test_preview_translation_shows_activity(controller_rig):
+    gate = asyncio.Event()
+    translator = FakeTranslator()
+    rig = translating_rig(controller_rig, translator)
+    locator = story_ref(1).locator
+    await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+    rig.repos.documents.set_translate(STORY_ID, True)
+    translator.gate = gate
+
+    opening = asyncio.create_task(rig.ctl.open(locator))
+    await until(lambda: translator.active == 1)
+    assert rig.events.activities[-1] == "Traduciendo…"
+
+    gate.set()
+    await asyncio.wait_for(opening, WAIT_S)
+    assert rig.events.activities[-1] == ""
+
+
+async def test_preview_translation_failure_clears_activity(controller_rig):
+    translator = FakeTranslator(failures=[RuntimeError("roto")])
+    rig = translating_rig(controller_rig, translator)
+    locator = story_ref(1).locator
+    await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+    rig.repos.documents.set_translate(STORY_ID, True)
+
+    await asyncio.wait_for(rig.ctl.open(locator), WAIT_S)
+    assert "Traduciendo…" in rig.events.activities
+    assert rig.events.activities[-1] == ""
+
+
+async def test_user_choice_beats_in_flight_detection(controller_rig):
+    import threading
+    rig = _english_rig(controller_rig)
+    await asyncio.wait_for(rig.ctl.open(story_ref(1).locator), WAIT_S)
+    real = rig.repos.documents.set_translate
+    released = threading.Event()
+    detecting = threading.Event()
+
+    def gated(doc_id, value):
+        if value is True and not released.is_set():  # la escritura de la detección
+            detecting.set()
+            released.wait(WAIT_S)
+        real(doc_id, value)
+
+    rig.repos.documents.set_translate = gated
+    await rig.play(STORY_ID)
+    await until(detecting.is_set)
+
+    choice = asyncio.create_task(rig.ctl.set_translate(STORY_ID, False))
+    await asyncio.sleep(0.05)
+    released.set()
+    await asyncio.wait_for(choice, WAIT_S)
+    await settle()
+
+    assert rig.repos.documents.get_translate(STORY_ID) is False

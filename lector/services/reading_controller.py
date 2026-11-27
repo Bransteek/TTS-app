@@ -393,7 +393,7 @@ class ReadingController:
     async def open_text(self, text: str) -> tuple[Document, Chapter, ProgressRecord | None]:
         """Vista previa de un texto pegado: se guarda siempre, sea cual sea `store_text`."""
         await self._ensure_settings()
-        doc, chapter = make_pasted_document(text)
+        doc, chapter = await asyncio.to_thread(make_pasted_document, text)
         source = PastedTextSource(doc, self._repos.chapters, chapter)
         await self._text_writes.run(
             store_opened, self._repos.documents, self._repos.chapters, doc, chapter, True,
@@ -533,13 +533,26 @@ class ReadingController:
         if base is None:
             return
         current, epoch, nav = base[0], self._epoch, self._session.nav
-        nav.reset_visited(current.ref)  # un salto manual nunca es un ciclo por sí solo
+
+        def load():
+            # Un salto manual nunca es un ciclo por sí solo (justo antes de buscar: mientras
+            # se descargaba el traductor, el productor pudo avanzar).
+            nav.reset_visited(current.ref)
+            return nav.next_of(current)
+
         with self._visible_wait(), self._held_end():
             try:
-                nxt = await self._navigate(nav.next_of(current))
+                nxt = await self._navigate(self._jump_nav(load))
             except AmbiguousNextChapter as exc:
                 self._notice("warn", exc.user_message)
                 self._emit("on_needs_choice", list(exc.candidates))
+                return
+            except TranslationFailed as exc:
+                # «Reanudar» vuelve a probar el salto: el siguiente conocido o, si no se
+                # sabe, el que siga al actual (como al terminar el capítulo).
+                target = (_Launch(current.next_ref, 0, True, True) if current.next_ref
+                          else _Launch(current, len(current.sentences), False, False))
+                await self._hold_jump(target, epoch, exc)
                 return
             except LectorError as exc:
                 self._notice("warn", exc.user_message)
@@ -560,8 +573,12 @@ class ReadingController:
             return
         current, epoch = base[0], self._epoch
         with self._visible_wait(), self._held_end():
+            nav = self._session.nav
             try:
-                previous = await self._navigate(self._session.nav.prev_of(current))
+                previous = await self._navigate(self._jump_nav(lambda: nav.prev_of(current)))
+            except TranslationFailed as exc:
+                await self._hold_jump(_Launch(current.prev_ref, 0, True, True), epoch, exc)
+                return
             except LectorError as exc:
                 self._notice("warn", exc.user_message)
                 return
@@ -595,8 +612,12 @@ class ReadingController:
             return True
         epoch = self._epoch
         with self._held_end():
+            nav = session.nav
             try:
-                chapter = await self._navigate(session.nav.get(ref))
+                chapter = await self._navigate(self._jump_nav(lambda: nav.get(ref)))
+            except TranslationFailed as exc:
+                await self._hold_jump(_Launch(ref, 0, True, True), epoch, exc)
+                return False
             except LectorError as exc:
                 self._notice("warn", exc.user_message)
                 return False
@@ -611,8 +632,12 @@ class ReadingController:
         base = self._base()
         current, epoch = (base[0] if base else None), self._epoch
         with self._visible_wait(), self._held_end():
+            nav = self._session.nav
             try:
-                chapter = await self._navigate(self._session.nav.get(ref))
+                chapter = await self._navigate(self._jump_nav(lambda: nav.get(ref)))
+            except TranslationFailed as exc:
+                await self._hold_jump(_Launch(ref, 0, True, True), epoch, exc)
+                return
             except LectorError as exc:
                 self._notice("warn", exc.user_message)
                 return
@@ -696,16 +721,21 @@ class ReadingController:
         if self._deps.translator is None:
             return
         async with self._lock:
-            await asyncio.to_thread(self._repos.documents.set_translate, doc_id, on)
             session = self._session
+            live = (not self._closed and session is not None
+                    and session.doc.doc_id == doc_id and self._active)
+            if live:
+                launch = self._toggle_launch()
+                self._epoch += 1
+                # Antes de guardar (una detección en curso no pisa la elección) y antes de
+                # clear() (ningún enqueue se cuela después).
+                await self._cancel_producer()
+            await asyncio.to_thread(self._repos.documents.set_translate, doc_id, on)
             if self._closed or session is None or session.doc.doc_id != doc_id:
                 return
-            if not self._active:
+            if not live:
                 await self._rebuild_navigator(on)
                 return
-            launch = self._toggle_launch()
-            self._epoch += 1
-            await self._cancel_producer()  # antes de clear(): ningún enqueue se cuela después
             self._player.clear()
             self._planned.clear()
             await self._rebuild_navigator(on)  # cancela la precarga del modo anterior
@@ -1093,9 +1123,15 @@ class ReadingController:
             return chapter
         translate = language == "en"
         log.info("Idioma detectado en %s: %s", chapter.ref.locator, language)
+        write = asyncio.ensure_future(asyncio.to_thread(
+            self._repos.documents.set_translate, session.doc.doc_id, translate))
         try:
-            await asyncio.to_thread(self._repos.documents.set_translate,
-                                    session.doc.doc_id, translate)
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # El hilo no se cancela: quien canceló (set_translate) guarda después que él.
+            await asyncio.wait({write})
+            write.exception()  # ya se sabe; que asyncio no avise de un fallo sin leer
+            raise
         except Exception:
             log.warning("No se pudo guardar la marca de traducción", exc_info=True)
         if not translate:
@@ -1434,14 +1470,53 @@ class ReadingController:
             elif self._last_launch is not None:
                 self._launch(self._last_launch)
 
+    async def _jump_nav(self, load: Callable[[], Awaitable[Any]]) -> Any:
+        """Navegación de un salto manual: si la sesión traduce, antes descarga el modelo si
+        falta (como el productor). Sin traductor es `load()` tal cual."""
+        session = self._session
+        if session is not None and session.translate and self._deps.translator is not None:
+            was_loading = self._loading
+            try:
+                await self._ensure_translator()
+            finally:
+                self._loading = was_loading
+                self._refresh()
+        return await load()
+
+    async def _hold_jump(self, launch: _Launch, epoch: int, exc: LectorError) -> None:
+        """Un salto manual no se pudo traducir: se corta lo que sonaba y la sesión queda en
+        la misma pausa que deja el productor (_End con hold); «Reanudar» lanza `launch`."""
+        async with self._lock:
+            if epoch != self._epoch or not self._controllable():
+                return  # otro salto, play() o stop() ya cambiaron la sesión
+            log.warning("El salto queda en pausa: %s", exc.user_message)
+            self._epoch += 1
+            await self._cancel_producer()  # antes de clear(): ningún enqueue se cuela después
+            playing = self._playing()
+            self._player.clear()
+            self._planned.clear()
+            if playing is not None:
+                self._set_mark_before(*playing)
+            self._last_launch = launch
+            self._next_unqueued = (launch.target, launch.sentence)
+            self._end, self._end_held = None, None
+            self._active = True
+            self._finish(_End(SessionState.PAUSED, ("warn", exc.user_message), hold=True))
+
     async def _remember_next(self, chapter: Chapter, ref: ChapterRef) -> None:
         chapter.next_ref = ref  # también en memoria: el navegador ya no vuelve a preguntar
         chapter.next_candidates = []
-        store = self._settings.store_text
+        doc_id = self._session.doc.doc_id
         try:
+            if chapter.translated:
+                # Se guarda el original, nunca la traducción: solo cambia el «siguiente».
+                await asyncio.to_thread(
+                    self._repos.chapters.set_next, doc_id, chapter.ref.locator, ref.locator
+                )
+                return
+            store = self._settings.store_text
             await self._text_writes.run(
-                self._repos.chapters.save, self._session.doc.doc_id, chapter, store,
-                with_text=store,
+                self._repos.chapters.save, doc_id, chapter, store, with_text=store,
             )
         except Exception:
             log.warning("No se pudo recordar el capítulo elegido", exc_info=True)
@@ -1589,12 +1664,15 @@ class ReadingController:
             return chapter
         if await self._translate_flag(doc.doc_id) is not True:
             return chapter
+        self._on_nav_translating(True)  # «Traduciendo…», como en la lectura
         try:
             return await localize(chapter, self._deps.translator)
         except Exception:
             log.warning("No se pudo traducir la vista previa de %s; se muestra el original",
                         chapter.ref.locator, exc_info=True)
             return chapter
+        finally:
+            self._on_nav_translating(False)
 
     def _refresh_session_doc(self, fresh: Document) -> None:
         """Se volvió a abrir el documento de la sesión: toma su lista de capítulos nueva.

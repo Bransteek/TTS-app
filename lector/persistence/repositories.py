@@ -244,6 +244,9 @@ def _row_to_progress(r) -> ProgressRecord:
 
 class ChapterRepo(_Repo):
     def save(self, doc_id: str, chapter: Chapter, store_text: bool) -> None:
+        if chapter.translated:
+            # Se guarda el original, nunca la traducción.
+            raise ValueError("No se guarda un capítulo traducido")
         text = chapter.text if store_text else None
         paragraphs_json = (
             json.dumps([[p.text, p.page] for p in chapter.paragraphs], ensure_ascii=False)
@@ -261,6 +264,12 @@ class ChapterRepo(_Repo):
             )
 
         self._run(op)
+
+    def set_next(self, doc_id: str, locator: str, next_locator: str | None) -> None:
+        """Cambia solo el «siguiente» guardado del capítulo (sin tocar su texto)."""
+        self._run(lambda c: c.execute(
+            "UPDATE chapters SET next_locator=? WHERE doc_id=? AND locator=?",
+            (next_locator, doc_id, locator)))
 
     def get_text(self, doc_id: str, locator: str) -> Chapter | None:
         def op(c: sqlite3.Connection):

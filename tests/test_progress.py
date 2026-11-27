@@ -298,3 +298,25 @@ def test_progress_translated_roundtrip(conn):
     assert DocumentRepo(conn).list_recent()[0][1].translated is True
     repo.save(make_record(translated=False))
     assert repo.get("doc1").translated is False
+
+
+def test_chapter_save_refuses_translated(conn):
+    import dataclasses
+    DocumentRepo(conn).upsert(make_doc(), None, 10, 1.0)
+    chapter = dataclasses.replace(make_chapter(), translated=True)
+    with pytest.raises(ValueError):
+        ChapterRepo(conn).save("doc1", chapter, True)
+    assert ChapterRepo(conn).get_text("doc1", REFS[0].locator) is None
+
+
+def test_chapter_set_next_keeps_text(conn):
+    DocumentRepo(conn).upsert(make_doc(), None, 10, 1.0)
+    repo = ChapterRepo(conn)
+    original = make_chapter()
+    repo.save("doc1", original, True)
+
+    repo.set_next("doc1", REFS[0].locator, "https://x/otro")
+
+    stored = repo.get_text("doc1", REFS[0].locator)
+    assert stored.text == original.text
+    assert stored.next_ref.locator == "https://x/otro"
