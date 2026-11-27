@@ -28,6 +28,7 @@ from typing import Any, Protocol
 from lector.audio.player import AudioPlayer, QueuedClip
 from lector.content import registry
 from lector.content.base import ContentSource
+from lector.content.pasted_text import PastedTextSource, make_pasted_document
 from lector.content.segmenter import is_speakable, make_chunks
 from lector.errors import (
     AUDIO_OUTPUT_LOST,
@@ -387,6 +388,22 @@ class ReadingController:
         self._refresh_session_doc(doc)
         log.info("Abierto %s (documento %s, capítulo índice %s)",
                  chapter.ref.locator, doc.doc_id, chapter.ref.index)
+        return doc, chapter, progress
+
+    async def open_text(self, text: str) -> tuple[Document, Chapter, ProgressRecord | None]:
+        """Vista previa de un texto pegado: se guarda siempre, sea cual sea `store_text`."""
+        await self._ensure_settings()
+        doc, chapter = make_pasted_document(text)
+        source = PastedTextSource(doc, self._repos.chapters, chapter)
+        await self._text_writes.run(
+            store_opened, self._repos.documents, self._repos.chapters, doc, chapter, True,
+            with_text=True,
+        )
+        progress = await asyncio.to_thread(self._repos.progress.get, doc.doc_id)
+        chapter = await self._localized_preview(doc, chapter)
+        self._preview = (source, doc, chapter)
+        self._refresh_session_doc(doc)
+        log.info("Texto pegado abierto (documento %s)", doc.doc_id)
         return doc, chapter, progress
 
     async def play(self, doc_id: str, start: Position | None = None, *,
@@ -1019,7 +1036,9 @@ class ReadingController:
                     self._finish(_End(SessionState.NEEDS_ATTENTION, ("warn", exc.user_message)))
                     return
                 if nxt is None:
-                    self._finish(_End(SessionState.COMPLETED, ("info", NO_MORE_CHAPTERS)))
+                    notice = (CHAPTER_FINISHED if self._session.doc.kind is SourceKind.TEXT
+                              else NO_MORE_CHAPTERS)
+                    self._finish(_End(SessionState.COMPLETED, ("info", notice)))
                     return
                 nxt = await self._decide(nxt)
                 nav = self._session.nav
@@ -1527,7 +1546,9 @@ class ReadingController:
             doc = await asyncio.to_thread(self._repos.documents.get, doc_id)
             if doc is None:
                 raise LectorError(UNKNOWN_DOCUMENT)
-            if doc.kind is SourceKind.URL:
+            if doc.kind is SourceKind.TEXT:
+                source = PastedTextSource(doc, self._repos.chapters)
+            elif doc.kind is SourceKind.URL:
                 # Sin red: el texto guardado basta y la fuente real se abre al necesitarla.
                 source = DeferredSource(
                     lambda locator, _fetcher: self._open_source(locator), self._deps.fetcher, doc

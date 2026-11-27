@@ -32,7 +32,7 @@ def store_opened(
 ) -> None:
     """Síncrona (se llama en un hilo): documento al historial y capítulo abierto a la caché."""
     origin_path = size = mtime = None
-    if doc.kind is not SourceKind.URL:
+    if doc.kind not in (SourceKind.URL, SourceKind.TEXT):
         origin_path = doc.origin
         try:
             stat = Path(doc.origin).stat()
