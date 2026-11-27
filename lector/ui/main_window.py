@@ -51,6 +51,7 @@ from lector.ui.playback_controls import PlaybackControls, VoicePanel
 from lector.ui.preview_panel import ChoicePanel, PreviewPanel
 from lector.ui.resume_dialog import ResumeDialog, ResumeOffer
 from lector.ui.settings_dialog import SettingsDialog, SettingsServices
+from lector.ui.translation_setup import TranslatorDownloads
 from lector.ui.status_panels import VoiceStatusMixin
 
 log = logging.getLogger(__name__)
@@ -299,6 +300,14 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         self.add_top_banner(self.first_run_banner)
         self.first_run_banner.check()
 
+    def _translator_downloads(self) -> TranslatorDownloads | None:
+        """Descarga única del traductor: sobrevive al cierre de la configuración."""
+        if self._translation is None:
+            return None
+        if getattr(self, "_translator_dl", None) is None:
+            self._translator_dl = TranslatorDownloads(self._worker, self._translation, self)
+        return self._translator_dl
+
     @Slot()
     def show_settings(self) -> None:
         """Abre la configuración sin modalidad (si ya está abierta, la trae al frente)."""
@@ -311,6 +320,8 @@ class MainWindow(OpenFlowMixin, VoiceStatusMixin, QMainWindow):
         services = SettingsServices(
             self._worker, self._ctl, self._settings, self._models, self._voices,
             self._chapters, self.downloads, edge=self._edge, sample=self._sample,
+            translation=self._translation,
+            translation_downloads=self._translator_downloads(),
         )
         dialog = SettingsDialog(services, self)
         dialog.saved.connect(self.reload_settings)

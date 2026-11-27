@@ -129,3 +129,121 @@ def test_toggle_hidden_while_other_document_loads(qtbot, make_window, ctl):
     assert window.translate_check.isVisible() and not window.translate_check.isChecked()
     window.translate_check.click()
     assert wait_call(qtbot, ctl, "set_translate") == ("set_translate", "doc-2", True)
+
+
+# --- pestaña «Traducción» de la configuración ------------------------------------------------
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+from PySide6.QtWidgets import QMessageBox  # noqa: E402
+
+from lector.translate import TranslationTools  # noqa: E402
+from lector.translate.engine import LocalTranslator  # noqa: E402
+from lector.translate.model_manager import TranslationModelManager  # noqa: E402
+from lector.ui.translation_setup import TranslationPanel, TranslatorDownloads  # noqa: E402
+from tests.test_translation_models import FILES, make_zip  # noqa: E402
+
+
+def _tools(tmp_path, handler=None):
+    package = make_zip(FILES)
+    handler = handler or (lambda request: httpx.Response(200, content=package))
+    manager = TranslationModelManager(
+        tmp_path / "translate-models", transport=httpx.MockTransport(handler))
+    translator = LocalTranslator(manager.model_dir, loader=lambda _d: None)
+    return TranslationTools(manager, translator)
+
+
+def _panel(qtbot, worker, tools):
+    downloads = TranslatorDownloads(worker, tools)
+    panel = TranslationPanel(worker, tools, downloads)
+    qtbot.addWidget(panel)
+    qtbot.waitUntil(lambda: panel.loaded, timeout=WAIT_MS)
+    return panel
+
+
+def test_translation_tab_present_only_with_tools(qtbot, tmp_path, worker, conn, ctl):
+    from lector.persistence.repositories import (
+        ChapterRepo, SettingsRepo, VoicesCacheRepo,
+    )
+    from lector.tts.piper_engine import PiperModelManager
+    from lector.ui.piper_setup import PiperDownloads
+    from lector.ui.settings_dialog import SettingsDialog, SettingsServices
+
+    models = PiperModelManager(tmp_path / "voces")
+
+    def build(tools):
+        services = SettingsServices(
+            worker, ctl, SettingsRepo(conn), models, VoicesCacheRepo(conn),
+            ChapterRepo(conn), PiperDownloads(worker, models), translation=tools,
+        )
+        dialog = SettingsDialog(services)
+        qtbot.addWidget(dialog)
+        return dialog
+
+    titles = lambda d: [d.tabs.tabText(i) for i in range(d.tabs.count())]  # noqa: E731
+    assert "Traducción" not in titles(build(None))
+    with_tools = titles(build(_tools(tmp_path)))
+    assert with_tools[with_tools.index("Lectura") + 1] == "Traducción"
+
+
+def test_status_not_installed_then_download(qtbot, tmp_path, worker):
+    import threading
+
+    seen_threads: list[int] = []
+
+    def handler(request):
+        seen_threads.append(threading.get_ident())
+        return httpx.Response(200, content=make_zip(FILES))
+
+    tools = _tools(tmp_path, handler)
+    panel = _panel(qtbot, worker, tools)
+    assert panel.status_label.text() == (
+        "No instalado. Se descargará solo (88 MB) cuando una obra en inglés lo necesite.")
+    assert panel.download_button.isHidden() is False
+    assert panel.delete_button.isHidden()
+    texts: list[str] = []
+    panel._downloads.progress.connect(lambda _f: texts.append(panel.status_label.text()))
+    panel.download_button.click()
+    assert panel.status_label.text() == "Descargando… 0 %"
+    qtbot.waitUntil(lambda: tools.manager.is_installed()
+                    and panel.status_label.text().startswith("Instalado ("), timeout=WAIT_MS)
+    assert panel.status_label.text().endswith(" MB en disco).")
+    assert any(t.startswith("Descargando…") for t in texts)
+    assert seen_threads and threading.get_ident() not in seen_threads
+    assert panel.download_button.isHidden() and not panel.delete_button.isHidden()
+
+
+def _preinstall(tools):
+    import asyncio
+    asyncio.run(tools.manager.download())
+
+
+def test_delete_unloads_then_deletes(qtbot, tmp_path, worker, monkeypatch):
+    tools = _tools(tmp_path)
+    _preinstall(tools)
+    order: list[str] = []
+    real_unload, real_delete = tools.translator.unload, tools.manager.delete
+    monkeypatch.setattr(tools.translator, "unload", lambda: (order.append("unload"), real_unload()))
+    monkeypatch.setattr(tools.manager, "delete", lambda: (order.append("delete"), real_delete()))
+    panel = _panel(qtbot, worker, tools)
+    assert panel.status_label.text().startswith("Instalado (")
+    assert not panel.delete_button.isHidden()
+
+    asked: list[str] = []
+
+    def answer(value):
+        def question(_parent, _title, text, *a, **k):
+            asked.append(text)
+            return value
+        return question
+
+    monkeypatch.setattr(QMessageBox, "question", answer(QMessageBox.StandardButton.No))
+    panel.delete_button.click()
+    assert asked == ["¿Borrar el traductor? Se volverá a descargar (88 MB) cuando una obra lo necesite."]
+    assert order == [] and tools.manager.is_installed()
+
+    monkeypatch.setattr(QMessageBox, "question", answer(QMessageBox.StandardButton.Yes))
+    panel.delete_button.click()
+    qtbot.waitUntil(lambda: panel.status_label.text().startswith("No instalado"), timeout=WAIT_MS)
+    assert order == ["unload", "delete"]
+    assert tools.manager.is_installed() is False

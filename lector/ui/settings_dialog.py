@@ -36,10 +36,12 @@ from PySide6.QtWidgets import (
 from lector.persistence.repositories import ChapterRepo, SettingsRepo, VoicesCacheRepo
 from lector.services.worker import AsyncWorker
 from lector.tts.base import EDGE_SPEED_RANGE
+from lector.translate import TranslationTools
 from lector.tts.piper_engine import PiperModelManager
 from lector.services.sample_player import SamplePlayer
 from lector.ui.jobs import error_text, run_job
 from lector.ui.piper_setup import PiperDownloads, PiperSetupPanel
+from lector.ui.translation_setup import TranslationPanel, TranslatorDownloads
 from lector.ui.playback_controls import edge_voice_items
 
 log = logging.getLogger(__name__)
@@ -100,6 +102,8 @@ class SettingsServices:
     downloads: PiperDownloads
     edge: Any = None  # EdgeEngine (list_voices, set_known_voices); None: sin «Actualizar lista»
     sample: SamplePlayer | None = None
+    translation: TranslationTools | None = None
+    translation_downloads: TranslatorDownloads | None = None  # compartida; si no, la crea el diálogo
 
 
 def _read(settings: SettingsRepo, voices: VoicesCacheRepo) -> tuple[dict, list[dict]]:
@@ -147,6 +151,13 @@ class SettingsDialog(QDialog):
         )
         self.tabs.addTab(self.piper_panel, "Voces locales (Piper)")
         self.tabs.addTab(self._build_reading(), "Lectura")
+        self.translation_panel: TranslationPanel | None = None
+        if services.translation is not None:
+            downloads = services.translation_downloads or TranslatorDownloads(
+                services.worker, services.translation, self)
+            self.translation_panel = TranslationPanel(
+                services.worker, services.translation, downloads)
+            self.tabs.addTab(self.translation_panel, "Traducción")
         self.tabs.addTab(self._build_privacy(), "Privacidad")
 
         self.status_label = QLabel()
