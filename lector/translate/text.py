@@ -94,7 +94,25 @@ def balance_quotes(source: str, output: str) -> str:
     if src.endswith(_CLOSE_QUOTES) and not out.rstrip().endswith(tuple(_ANY_QUOTES)):
         trail = out[len(out.rstrip()) :]
         out = out.rstrip() + src[-1] + trail
+    if "“" in src and src.count("“") == src.count("”") and out.count("“") > out.count("”"):
+        out = _close_last_quote(out)
     return out
+
+
+def _close_last_quote(out: str) -> str:
+    depth_open: list[int] = []
+    for i, ch in enumerate(out):
+        if ch == "“":
+            depth_open.append(i)
+        elif ch == "”" and depth_open:
+            depth_open.pop()
+    if not depth_open:
+        return out
+    start = depth_open[-1]
+    for i in range(start + 1, len(out)):
+        if out[i] in ",!?.…":
+            return out[: i + 1] + "”" + out[i + 1 :]
+    return out + "”"
 
 
 def detect_language(text: str) -> str | None:

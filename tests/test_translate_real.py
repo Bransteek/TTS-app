@@ -29,3 +29,4 @@ async def test_real_quotes_kept():
     finally:
         tr.unload()
     assert out[0].startswith("“")
+    assert out[0].count("“") == out[0].count("”")

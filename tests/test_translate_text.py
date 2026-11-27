@@ -74,6 +74,12 @@ def test_balance_quotes():
     assert balance_quotes("“Go.”", "“Ve.”") == "“Ve.”"
 
 
+def test_balance_quotes_closes_lost_quote():
+    assert balance_quotes("“Let's go,” he said.", "“Vamos, dijo.") == "“Vamos,” dijo."
+    assert balance_quotes("“Let's go,” he said.", "“Vamos,” dijo.") == "“Vamos,” dijo."
+    assert balance_quotes("He said go.", "Dijo “vamos.") == "Dijo “vamos."
+
+
 def test_detect_language():
     assert detect_language(EN_PARAGRAPH) == "en"
     assert detect_language(ES_PARAGRAPH) == "es"
