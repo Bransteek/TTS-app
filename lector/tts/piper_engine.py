@@ -16,6 +16,7 @@ import numpy as np
 
 from ..audio.pcm import OUTPUT_RATE, resample
 from ..errors import PageUnreachable, PiperModelMissing, SynthesisFailed
+from ..idle import IdleRelease
 from ..models import Chunk
 from .base import AudioClip, clamp_speed
 
@@ -24,6 +25,9 @@ log = logging.getLogger(__name__)
 # Mismo patrón que piper.download_voices.URL_FORMAT; se duplica para no importar
 # piper (y onnxruntime) al arrancar.
 _VOICE_HOST = "huggingface.co"
+# Piper suele ser solo el respaldo de Edge: sin sintetizar durante este tiempo, la voz
+# (~190 MB) se suelta. Si Edge cae, Piper sintetiza seguido y se queda cargada.
+IDLE_RELEASE_S = 300.0
 _URL = (
     "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
     "{family}/{family}_{region}/{voice}/{quality}/{name}{ext}?download=true"
@@ -163,12 +167,27 @@ def split_voice(voice: str) -> tuple[str, str | None]:
 class PiperEngine:
     name = "piper"
 
-    def __init__(self, manager: PiperModelManager, loader=None):
+    def __init__(self, manager: PiperModelManager, loader=None, idle_s: float = IDLE_RELEASE_S):
         self._manager = manager
         self._loader = loader
         self._loaded_name: str | None = None
         self._loaded = None
         self._lock = threading.Lock()
+        self._idle = IdleRelease(idle_s, self._release_if_idle)
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded is not None
+
+    def _release_if_idle(self) -> None:
+        with self._lock:
+            if self._loaded is not None and self._idle.expired():
+                self._loaded, self._loaded_name = None, None
+                log.info("Voz Piper liberada de la memoria por inactividad")
+
+    def _touch(self) -> None:
+        if self._loaded is not None:
+            self._idle.touch()
 
     def _load(self, name: str):
         if not self._manager.is_installed(name):
@@ -211,7 +230,10 @@ class PiperEngine:
 
     def _load_locked(self, name: str):
         with self._lock:
-            return self._load(name)
+            try:
+                return self._load(name)
+            finally:
+                self._touch()
 
     async def synthesize(self, chunk: Chunk, voice: str, speed: float) -> AudioClip:
         name, speaker = split_voice(voice)
@@ -237,29 +259,37 @@ class PiperEngine:
         self, chunk: Chunk, name: str, speaker: str | None, speed: float
     ) -> AudioClip:
         with self._lock:
-            model = self._load(name)
-            speaker_id = None
-            if speaker is not None:
-                id_map = getattr(model.config, "speaker_id_map", None) or {}
-                if id_map:
-                    speaker_id = id_map.get(speaker)
-                    if speaker_id is None:
-                        log.warning("Hablante Piper desconocido %r; se usa el predeterminado", speaker)
-            config = self._synthesis_config()(length_scale=1 / speed, speaker_id=speaker_id)
-            parts: list[np.ndarray] = []
-            marks: list[tuple[int, int]] = []
-            total = 0
-            for sentence in chunk.sentences:
-                samples = [
-                    resample(c.audio_int16_array, c.sample_rate, OUTPUT_RATE)
-                    for c in model.synthesize(sentence.text, config)
-                ]
-                pcm = np.concatenate(samples) if samples else np.zeros(0, np.int16)
-                if pcm.size == 0:
-                    continue  # sin muestras no hay marca (evita offsets duplicados)
-                marks.append((total, sentence.index))
-                parts.append(pcm)
-                total += pcm.size
+            try:
+                return self._synthesize_locked(chunk, name, speaker, speed)
+            finally:
+                self._touch()
+
+    def _synthesize_locked(
+        self, chunk: Chunk, name: str, speaker: str | None, speed: float
+    ) -> AudioClip:
+        model = self._load(name)
+        speaker_id = None
+        if speaker is not None:
+            id_map = getattr(model.config, "speaker_id_map", None) or {}
+            if id_map:
+                speaker_id = id_map.get(speaker)
+                if speaker_id is None:
+                    log.warning("Hablante Piper desconocido %r; se usa el predeterminado", speaker)
+        config = self._synthesis_config()(length_scale=1 / speed, speaker_id=speaker_id)
+        parts: list[np.ndarray] = []
+        marks: list[tuple[int, int]] = []
+        total = 0
+        for sentence in chunk.sentences:
+            samples = [
+                resample(c.audio_int16_array, c.sample_rate, OUTPUT_RATE)
+                for c in model.synthesize(sentence.text, config)
+            ]
+            pcm = np.concatenate(samples) if samples else np.zeros(0, np.int16)
+            if pcm.size == 0:
+                continue  # sin muestras no hay marca (evita offsets duplicados)
+            marks.append((total, sentence.index))
+            parts.append(pcm)
+            total += pcm.size
         if not parts:
             raise SynthesisFailed()
         return AudioClip(pcm=np.concatenate(parts), marks=marks)

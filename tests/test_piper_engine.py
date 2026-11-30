@@ -266,3 +266,36 @@ async def test_broken_piper_import_maps_to_missing(tmp_path, monkeypatch):
     with pytest.raises(PiperModelMissing):
         await engine.synthesize(chunk_of("Hola."), MODEL, 1.0)
     assert await engine.health_check(MODEL) is False
+
+
+async def _wait_for(cond, timeout=2.0):
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    while not cond():
+        assert _time.monotonic() < deadline, "no ocurrió a tiempo"
+        await asyncio.sleep(0.01)
+
+
+async def test_voice_released_after_idle_and_reloaded(tmp_path):
+    install(tmp_path)
+    loads: list = []
+
+    def loader(path):
+        loads.append(path)
+        return FakePiperVoice()
+
+    engine = PiperEngine(PiperModelManager(tmp_path), loader=loader, idle_s=0.05)
+    await engine.synthesize(chunk_of("Hola."), MODEL, 1.0)
+    assert engine.loaded
+    await _wait_for(lambda: not engine.loaded)
+    clip = await engine.synthesize(chunk_of("Otra vez."), MODEL, 1.0)
+    assert clip.pcm.size > 0
+    assert len(loads) == 2
+
+
+async def test_voice_released_after_health_check(tmp_path):
+    install(tmp_path)
+    engine = PiperEngine(PiperModelManager(tmp_path), loader=lambda p: FakePiperVoice(),
+                         idle_s=0.05)
+    assert await engine.health_check(MODEL)
+    await _wait_for(lambda: not engine.loaded)

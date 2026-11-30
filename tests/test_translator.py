@@ -137,3 +137,34 @@ async def test_cancel_stops_after_current_batch(tmp_path):
         await task
     await asyncio.sleep(0.4)
     assert len(model.batches) == 1
+
+
+async def wait_for(cond, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while not cond():
+        assert time.monotonic() < deadline, "no ocurrió a tiempo"
+        await asyncio.sleep(0.01)
+
+
+async def test_model_released_after_idle_and_reloaded(tmp_path):
+    tr, loads = make(FakeModel(), tmp_path, idle_s=0.05)
+    await tr.translate_paragraphs(["One."])
+    assert tr.loaded
+    await wait_for(lambda: not tr.loaded)
+    assert await tr.translate_paragraphs(["Two."]) == ["ES:Two."]
+    assert len(loads) == 2
+
+
+async def test_model_not_released_between_batches(tmp_path):
+    tr, loads = make(FakeModel(delay=0.1), tmp_path, idle_s=0.05, batch_sentences=1)
+    out = await tr.translate_paragraphs(["One. Two. Three."])
+    assert out == ["ES:One. ES:Two. ES:Three."]
+    assert len(loads) == 1
+
+
+async def test_model_kept_while_used_often(tmp_path):
+    tr, loads = make(FakeModel(), tmp_path, idle_s=0.3)
+    for _ in range(5):
+        await tr.translate_paragraphs(["Again."])
+        await asyncio.sleep(0.1)
+    assert tr.loaded and len(loads) == 1

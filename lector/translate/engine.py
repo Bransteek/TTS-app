@@ -2,13 +2,21 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
 from ..errors import TRANSLATOR_MISSING, TranslationFailed
+from ..idle import IdleRelease
 from .text import balance_quotes, has_letters, split_english, strip_format_chars
+
+log = logging.getLogger(__name__)
+
+# Sin traducir durante este tiempo, el modelo (~365 MB) se suelta. Recargarlo tarda
+# ~1 s y ocurre mientras suena el capítulo anterior.
+IDLE_RELEASE_S = 120.0
 
 
 class Translator(Protocol):
@@ -57,6 +65,7 @@ class LocalTranslator:
         model_dir: Path,
         loader: Callable[[Path], SentenceModel] = load_ct2_model,
         batch_sentences: int = 32,
+        idle_s: float = IDLE_RELEASE_S,
     ):
         self._dir = model_dir
         self._loader = loader
@@ -65,10 +74,22 @@ class LocalTranslator:
         # threading.Lock y no asyncio.Lock: si la espera se cancela, el hilo sigue
         # trabajando y el candado debe seguir tomado hasta que termine.
         self._lock = threading.Lock()
+        self._idle = IdleRelease(idle_s, self._release_if_idle)
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
 
     def unload(self) -> None:
+        self._idle.cancel()
         with self._lock:
             self._model = None
+
+    def _release_if_idle(self) -> None:
+        with self._lock:
+            if self._model is not None and self._idle.expired():
+                self._model = None
+                log.info("Traductor liberado de la memoria por inactividad")
 
     def _run_batch(self, sentences: list[str]) -> list[str]:
         with self._lock:
@@ -80,6 +101,9 @@ class LocalTranslator:
                 raise
             except Exception as exc:
                 raise TranslationFailed() from exc
+            finally:
+                if self._model is not None:
+                    self._idle.touch()
         if len(out) != len(sentences):
             raise TranslationFailed()
         return out

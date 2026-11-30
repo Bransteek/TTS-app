@@ -8,9 +8,16 @@ from __future__ import annotations
 import logging
 import sys
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+if __name__ == "__main__":
+    # Antes de cargar Qt: en macOS se relanza una vez para que la memoria de los
+    # modelos vuelva al sistema al soltarlos (ver lector/memory_tuning.py).
+    from lector.memory_tuning import ensure_malloc_tuning
 
-from lector.ui.app import APP_NAME, AlreadyRunning, build_app
+    ensure_malloc_tuning()
+
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+
+from lector.ui.app import APP_NAME, AlreadyRunning, build_app  # noqa: E402
 
 log = logging.getLogger("lector.main")
 
